@@ -811,6 +811,7 @@ transport failure so callers can clear their pending state."
 (defvar slack-activity-feed-buffer-message-keymap
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map slack-message-keymap)
+    (define-key map (kbd "u") #'slack-activity-feed-toggle-unread)
     map)
   "Keymap for message regions in `slack-activity-feed-buffer-mode'.
 Inherits from `slack-message-keymap'; bindings here shadow the

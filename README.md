@@ -589,6 +589,12 @@ keys self-insert at the prompt. Message commands remain available on
 timestamps, reactions, and links too. Each button's own bindings, such
 as `RET`, take precedence.
 
+In Activity, `u` toggles the unread filter everywhere, including on
+message text and buttons. Use `U` on a message to toggle its thread
+subscription (`U` in All Threads retains its unfollow action).
+Keeping these keys distinct prevents moving point from
+changing an unread-filter command into a subscription change.
+
 Each interactive mode also has its own message-region map inheriting
 from `slack-message-keymap`, for bindings that should differ per
 buffer type: `slack-message-buffer-message-keymap`,

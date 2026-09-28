@@ -34,18 +34,26 @@
 (defconst slack-all-threads-buffer--page-key 'all-threads
   "Durable page-state key for the unified threads view.")
 
+(defvar slack-all-threads-buffer-message-keymap
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map slack-message-keymap)
+    (define-key map (kbd "U") #'slack-all-threads-unfollow-at-point)
+    map)
+  "Message commands for All Threads, preserving its unfollow action.")
+
 (define-derived-mode slack-all-threads-buffer-mode
   slack-buffer-mode
   "Slack All Threads"
   "Major mode for the Slack `all-threads' feed.
 
 Message-region bindings (active when point is on a thread entry):
-\\{slack-message-keymap}
+\\{slack-all-threads-buffer-message-keymap}
 Buffer-wide bindings:
 \\{slack-all-threads-buffer-mode-map}"
   (add-hook 'lui-pre-output-hook 'slack-mrkdwn-add-face nil t)
   (add-hook 'lui-pre-output-hook 'slack-display-inline-action t t)
   (add-hook 'post-command-hook #'slack-buffer--maybe-load-more-at-end nil t)
+  (setq-local slack-buffer-message-keymap slack-all-threads-buffer-message-keymap)
   (cursor-sensor-mode))
 
 (defface slack-all-thread-buffer-thread-header-face

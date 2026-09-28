@@ -2163,5 +2163,52 @@ produces a newline with `not-tracked-p'."
         (goto-char (point-max))
         (should (eq (key-binding "r") #'self-insert-command))))))
 
+(ert-deftest slack-test-unread-and-subscription-key-dispatch ()
+  "Moving point must not turn unread filtering into subscription changes."
+  (dolist (mode '(slack-activity-feed-buffer-mode slack-message-buffer-mode
+                 slack-thread-message-buffer-mode slack-all-threads-buffer-mode))
+    (slack-test--with-slack-buffer-mode
+      (let ((change-major-mode-hook nil))
+        (funcall mode))
+      (let ((lui-time-stamp-position 'left)
+            (lui-time-stamp-format "[%H:%M] "))
+        (lui-insert-with-text-properties
+         (concat "body " (propertize "reaction" 'keymap slack-reaction-keymap)
+                 " <https://example.com|link>")
+         'ts "1710000000.000100"))
+      (goto-char (point-min))
+      (while (< (point) lui-output-marker)
+        (when (get-text-property (point) 'ts)
+          (should (eq (key-binding "U")
+                      (if (eq mode 'slack-all-threads-buffer-mode)
+                          #'slack-all-threads-unfollow-at-point
+                        #'slack-thread-toggle-subscription))))
+        (if (eq mode 'slack-activity-feed-buffer-mode)
+            (should (eq (key-binding "u") #'slack-activity-feed-toggle-unread))
+          (should-not (eq (key-binding "u") #'slack-thread-toggle-subscription)))
+        (forward-char))
+      (goto-char (point-max))
+      (should (eq (key-binding "U")
+                  (if (eq mode 'slack-all-threads-buffer-mode)
+                      #'slack-all-threads-unfollow-at-point
+                    #'self-insert-command)))
+      (should (eq (key-binding "u")
+                  (if (eq mode 'slack-activity-feed-buffer-mode)
+                      #'slack-activity-feed-toggle-unread
+                    #'self-insert-command))))))
+
+(ert-deftest slack-test-feed-buffer-commands-do-not-conflict-with-messages ()
+  "Feed buffer commands retain their meanings on message text."
+  (dolist (maps (list (cons slack-activity-feed-buffer-mode-map
+                           slack-activity-feed-buffer-message-keymap)
+                     (cons slack-all-threads-buffer-mode-map
+                           slack-all-threads-buffer-message-keymap)))
+    (map-keymap
+     (lambda (event command)
+       (when (commandp command)
+         (let ((message-command (lookup-key (cdr maps) (vector event))))
+           (should (or (null message-command) (eq message-command command))))))
+     (car maps))))
+
 (provide 'test-buffer-rendering)
 ;;; test-buffer-rendering.el ends here
