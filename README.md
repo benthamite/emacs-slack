@@ -233,8 +233,8 @@ Some terminology in the `slack-` functions:
     insertion errors remain distinct from request failures after a page commits
     and never leave subsequent `(load more)` attempts locked
   - opening a watched-channel Activity feed entry marks that channel read and
-    clears the local Activity unread state for the entry after Slack confirms
-    the mark
+    clears the local Activity unread state and bullet for the entry after
+    Slack confirms the mark, from anywhere in the entry's message body
   - opening an already-read watched-channel entry never moves the channel's
     server-side read cursor backward (which would mark newer messages unread
     in every Slack client)

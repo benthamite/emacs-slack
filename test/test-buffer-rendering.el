@@ -2210,5 +2210,19 @@ produces a newline with `not-tracked-p'."
            (should (or (null message-command) (eq message-command command))))))
      (car maps))))
 
+(ert-deftest slack-test-activity-feed-erase-bullet-below-blank-body-line ()
+  "Erasing the unread bullet works from below a blank line in the body."
+  (with-temp-buffer
+    (insert "● #media\n")
+    (let ((body-start (point)))
+      (insert "Summary\n\nSecond paragraph\n")
+      (put-text-property body-start (point) 'ts "1790784136.977899"))
+    (insert "\n")
+    (goto-char (point-min))
+    (search-forward "Second")
+    (slack-activity-feed--erase-unread-bullet)
+    (goto-char (point-min))
+    (should (looking-at-p "  #media"))))
+
 (provide 'test-buffer-rendering)
 ;;; test-buffer-rendering.el ends here

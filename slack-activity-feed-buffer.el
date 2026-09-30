@@ -1893,16 +1893,19 @@ for that entry."
 
 (defun slack-activity-feed--erase-unread-bullet ()
   "Replace the unread bullet on the current activity item's header line.
-The bullet sits on the context-header line that precedes the
-message body, so search backward from point (bounded by the
-previous blank separator between items) to locate it."
-  (let ((limit (save-excursion
-                 (if (re-search-backward "^$" nil t)
-                     (point)
-                   (point-min))))
+The bullet sits on the context-header line immediately before the
+message body.  When point is inside the body, locate that line from
+the start of the body's `ts' region; the body itself may contain
+blank lines, so the nearest blank line is not an item boundary."
+  (let ((ts (get-text-property (point) 'ts))
         (inhibit-read-only t))
-    (goto-char (line-end-position))
-    (when (search-backward "\u25cf" limit t)
+    (when ts
+      (when (and (> (point) (point-min))
+                 (equal ts (get-text-property (1- (point)) 'ts)))
+        (goto-char (previous-single-property-change (point) 'ts)))
+      (forward-line -1))
+    (goto-char (line-beginning-position))
+    (when (search-forward "\u25cf" (line-end-position) t)
       (replace-match " "))))
 
 (define-key slack-activity-feed-buffer-mode-map (kbd "RET") 'slack-feed-open-at-point)
