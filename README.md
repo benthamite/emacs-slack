@@ -240,6 +240,9 @@ Some terminology in the `slack-` functions:
     in every Slack client)
   - press <kbd>t</kbd> on an Activity feed thread entry to open the associated
     thread
+  - <kbd>RET</kbd> on a reaction or mention of a thread reply opens the reply in
+    its thread, even though Slack's Activity payload omits the thread, and
+    such replies load in the feed instead of showing as unavailable
   - press <kbd>u</kbd> (`slack-thread-toggle-subscription`) on any message in
     the Activity feed, a channel, or another message view to follow or
     unfollow its thread; the command no longer requires a thread buffer

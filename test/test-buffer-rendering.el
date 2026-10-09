@@ -616,6 +616,92 @@ produces a newline with `not-tracked-p'."
         (when (buffer-live-p emacs-buffer)
           (kill-buffer emacs-buffer))))))
 
+;; Slack's message_reaction and at_user Activity payloads omit
+;; `thread_ts' even for thread replies, so the feed must learn it from
+;; conversations.replies rather than treating the reply as top-level.
+
+(defun slack-test--reaction-activity-message (ts channel)
+  "Return an Activity message for TS in CHANNEL without a thread_ts."
+  (make-instance 'activity-message
+                 :ts ts
+                 :channel (oref channel id)
+                 :is-broadcast nil
+                 :thread-ts nil
+                 :author-id nil))
+
+(ert-deftest slack-test-activity-resolve-thread-ts-fetches-reply-thread ()
+  "An uncached reply without a payload thread_ts resolves to its thread."
+  (slack-test-setup
+    (let ((activity-message
+           (slack-test--reaction-activity-message "1710000005.000200" channel))
+          (requested nil)
+          (resolved :unset))
+      (cl-letf (((symbol-function 'slack-conversations-replies)
+                 (cl-function
+                  (lambda (_room ts _team &key after-success &allow-other-keys)
+                    (push ts requested)
+                    (funcall after-success
+                             (list (slack-test--make-message
+                                    ts "reply" nil nil "1710000000.000100"))
+                             nil nil)))))
+        (slack-activity-feed--resolve-thread-ts
+         activity-message channel team
+         (lambda (thread-ts) (setq resolved thread-ts))))
+      (should (equal requested '("1710000005.000200")))
+      (should (equal resolved "1710000000.000100")))))
+
+(ert-deftest slack-test-activity-resolve-thread-ts-uses-source-message ()
+  "A fetched source message supplies the thread_ts without a request."
+  (slack-test-setup
+    (let ((activity-message
+           (slack-test--reaction-activity-message "1710000005.000200" channel))
+          (resolved :unset))
+      (oset activity-message source-message
+            (slack-test--make-message
+             "1710000005.000200" "reply" nil nil "1710000000.000100"))
+      (cl-letf (((symbol-function 'slack-conversations-replies)
+                 (lambda (&rest _) (error "Unexpected request"))))
+        (slack-activity-feed--resolve-thread-ts
+         activity-message channel team
+         (lambda (thread-ts) (setq resolved thread-ts))))
+      (should (equal resolved "1710000000.000100")))))
+
+(ert-deftest slack-test-activity-prefetch-fetches-reply-without-thread-ts ()
+  "Prefetch finds a reply whose Activity payload lacks thread_ts."
+  (slack-test-setup
+    (let* ((ts "1710000005.000200")
+           (activity
+            (make-instance
+             'slack-activity
+             :is-unread nil
+             :feed-ts ts
+             :item (make-instance
+                    'activity-item
+                    :type "message_reaction"
+                    :message (slack-test--reaction-activity-message ts channel)
+                    :reaction nil)))
+           (fetched nil)
+           (done nil))
+      (cl-letf (((symbol-function 'slack-room-find)
+                 (lambda (&rest _) channel))
+                ((symbol-function 'slack-conversations-history)
+                 (lambda (&rest _) (error "History cannot return replies")))
+                ((symbol-function 'slack-conversations-replies)
+                 (cl-function
+                  (lambda (_room thread-key _team &key after-success
+                                 &allow-other-keys)
+                    (should (equal thread-key ts))
+                    (funcall after-success
+                             (list (slack-test--make-message
+                                    ts "reply" nil nil "1710000000.000100"))
+                             nil nil)))))
+        (slack-activity-feed--prefetch-messages
+         (list activity) team
+         (lambda () (setq done t))
+         (lambda (_room messages) (setq fetched messages))))
+      (should done)
+      (should (equal (mapcar #'slack-ts fetched) (list ts))))))
+
 ;;; ---- 5. Lui-insert basic behavior ----
 
 (ert-deftest slack-test-lui-insert-adds-text ()

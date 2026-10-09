@@ -1161,8 +1161,8 @@ https://api.slack.com/changelog/2019-09-what-they-see-is-what-you-get-and-more-a
                                                          :reaction nil)))
            (called nil)
            (unavailable nil))
-      (cl-letf (((symbol-function 'slack-conversations-history)
-                 (lambda (_room _team &rest args)
+      (cl-letf (((symbol-function 'slack-conversations-replies)
+                 (lambda (_room _ts _team &rest args)
                    (let ((on-error (plist-get args :on-error)))
                      (when (functionp on-error)
                        (funcall on-error :error-thrown '(error . "boom")))))))
@@ -1177,7 +1177,7 @@ https://api.slack.com/changelog/2019-09-what-they-see-is-what-you-get-and-more-a
       (should called)
       (should (eq unavailable activity)))))
 
-(ert-deftest slack-test-activity-feed-prefetch-messages-rejects-nonmatching-history ()
+(ert-deftest slack-test-activity-feed-prefetch-messages-rejects-nonmatching-replies ()
   (slack-test-setup
     (let* ((activity (make-instance 'slack-activity
                                     :is-unread t
@@ -1194,8 +1194,8 @@ https://api.slack.com/changelog/2019-09-what-they-see-is-what-you-get-and-more-a
            (called nil)
            (messages-called nil)
            (unavailable nil))
-      (cl-letf (((symbol-function 'slack-conversations-history)
-                 (lambda (room _team &rest args)
+      (cl-letf (((symbol-function 'slack-conversations-replies)
+                 (lambda (room _ts _team &rest args)
                    (funcall (plist-get args :after-success)
                             (list (make-instance 'slack-message
                                                  :type "message"

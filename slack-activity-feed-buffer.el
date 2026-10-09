@@ -245,68 +245,43 @@ TEAM is the team argument."
                      (not (equal ts "0"))
                      (not (equal channel "unknown"))
                      (not (slack-activity-feed--cached-message ts room)))
-            (let ((is-reply (and thread-ts
-                                 (not (string-equal ts thread-ts)))))
-              (condition-case err
-                  (if is-reply
-                      (slack-conversations-replies
-                       room thread-ts team
-                       :oldest ts
-                       :inclusive "true"
-                       :limit "1"
-                       :after-success
-                       (lambda (messages &rest _)
-                         (if (slack-activity-feed--find-message ts messages)
-                             (let ((matching-messages
-                                    (list (slack-activity-feed--find-message
-                                           ts messages))))
-                               (slack-room-set-messages
-                                room matching-messages team)
-                               (when (functionp messages-callback)
-                                 (funcall messages-callback
-                                          room matching-messages)))
-                           (when (functionp unavailable-callback)
-                             (funcall unavailable-callback activity)))
-                         (when (= 0 (cl-decf (car pending)))
-                           (funcall callback)))
-                       :on-error
-                       (lambda (&rest _)
-                         (when (functionp unavailable-callback)
-                           (funcall unavailable-callback activity))
-                         (when (= 0 (cl-decf (car pending)))
-                           (funcall callback))))
-                    (slack-conversations-history
-                     room team
-                     :latest ts
-                     :inclusive "true"
-                     :limit "1"
-                     :after-success
-                     (lambda (messages &rest _)
-                       (if (slack-activity-feed--find-message ts messages)
-                           (let ((matching-messages
-                                  (list (slack-activity-feed--find-message
-                                         ts messages))))
-                             (slack-room-set-messages
-                              room matching-messages team)
-                             (when (functionp messages-callback)
-                               (funcall messages-callback
-                                        room matching-messages)))
-                         (when (functionp unavailable-callback)
-                           (funcall unavailable-callback activity)))
-                       (when (= 0 (cl-decf (car pending)))
-                         (funcall callback)))
-                     :on-error
-                     (lambda (&rest _)
-                       (when (functionp unavailable-callback)
-                         (funcall unavailable-callback activity))
-                       (when (= 0 (cl-decf (car pending)))
-                         (funcall callback)))))
-                (error
-                 (message "slack-activity-feed: prefetch error for %s: %S" ts err)
-                 (when (functionp unavailable-callback)
-                   (funcall unavailable-callback activity))
-                 (when (= 0 (cl-decf (car pending)))
-                   (funcall callback)))))))))))
+            ;; conversations.replies accepts any message ts and returns
+            ;; the message with its thread_ts, so it also covers replies
+            ;; whose Activity payload omits thread_ts (message_reaction,
+            ;; at_user).  conversations.history cannot return replies.
+            (condition-case err
+                (slack-conversations-replies
+                 room (or thread-ts ts) team
+                 :oldest ts
+                 :inclusive "true"
+                 :limit "1"
+                 :after-success
+                 (lambda (messages &rest _)
+                   (if (slack-activity-feed--find-message ts messages)
+                       (let ((matching-messages
+                              (list (slack-activity-feed--find-message
+                                     ts messages))))
+                         (slack-room-set-messages
+                          room matching-messages team)
+                         (when (functionp messages-callback)
+                           (funcall messages-callback
+                                    room matching-messages)))
+                     (when (functionp unavailable-callback)
+                       (funcall unavailable-callback activity)))
+                   (when (= 0 (cl-decf (car pending)))
+                     (funcall callback)))
+                 :on-error
+                 (lambda (&rest _)
+                   (when (functionp unavailable-callback)
+                     (funcall unavailable-callback activity))
+                   (when (= 0 (cl-decf (car pending)))
+                     (funcall callback))))
+              (error
+               (message "slack-activity-feed: prefetch error for %s: %S" ts err)
+               (when (functionp unavailable-callback)
+                 (funcall unavailable-callback activity))
+               (when (= 0 (cl-decf (car pending)))
+                 (funcall callback))))))))))
 
 (defun slack-activity-feed--prefetch-rooms (activities team callback)
   "Prefetch uncached rooms for ACTIVITIES in TEAM, then call CALLBACK.
@@ -1766,22 +1741,19 @@ Call AFTER-HYDRATION before finishing the current generation."
   (slack-activity-feed--present
    (slack-activity-feed--selected-team) t))
 
-(cl-defmethod slack-feed--open ((_buf slack-activity-feed-buffer) ts)
-  "Open the activity feed entry at TS."
-  (if-let* ((room-id (get-text-property (point) 'room-id))
-            (buf slack-current-buffer)
+(cl-defmethod slack-feed--open ((buf slack-activity-feed-buffer) ts)
+  "Open the activity feed entry at TS in BUF."
+  (if-let* ((activity (slack-activity-feed--activity-from-ts buf ts))
+            (room-id (get-text-property (point) 'room-id))
             (team (slack-buffer-team buf))
             (room (slack-room-find room-id team)))
-      (let ((thread-ts (get-text-property (point) 'thread-ts)))
+      (progn
         (slack-team-ensure-registered team)
         (slack-activity-feed--mark-read team)
-        (cond
-         (thread-ts
-          (slack-open-message team room thread-ts thread-ts ts))
-         ((slack-activity-feed--thread-parent-p room ts)
-          (slack-open-message team room ts ts ts))
-         (t
-          (slack-open-message team room ts nil ts))))
+        (slack-activity-feed--resolve-thread-ts
+         (oref (oref activity item) message) room team
+         (lambda (thread-ts)
+           (slack-open-message team room (or thread-ts ts) thread-ts ts))))
     (error "Not possible to jump to message")))
 
 (cl-defmethod slack-buffer-display-thread ((buf slack-activity-feed-buffer) ts)
@@ -1790,22 +1762,54 @@ Call AFTER-HYDRATION before finishing the current generation."
             (msg (oref (oref activity item) message))
             (team (slack-buffer-team buf))
             (room (slack-room-find (oref msg channel) team)))
-      (let ((thread-ts (oref msg thread-ts)))
+      (progn
         (slack-team-ensure-registered team)
         (slack-activity-feed--mark-read team)
-        (if thread-ts
-            (slack-open-message team room thread-ts thread-ts ts)
-          (slack-open-message team room ts ts ts)))
+        (slack-activity-feed--resolve-thread-ts
+         msg room team
+         (lambda (thread-ts)
+           (let ((thread-ts (or thread-ts ts)))
+             (slack-open-message team room thread-ts thread-ts ts)))))
     (error "Not possible to jump to thread")))
 
-(defun slack-activity-feed--thread-parent-p (room ts)
-  "Return non-nil when the message at TS in ROOM has replies.
-The Slack API omits `thread_ts' from at_user and similar activity
-payloads even when the mentioned message is a thread parent.  Fall
-back to the cached message's `replies' slot to detect that case."
-  (when-let* ((msg (ignore-errors (slack-room-find-message room ts))))
-    (and (slot-boundp msg 'replies)
-         (oref msg replies))))
+(defun slack-activity-feed--message-thread-ts (message)
+  "Return the thread timestamp of MESSAGE, or nil when it is unthreaded."
+  (or (and (slot-boundp message 'thread-ts)
+           (oref message thread-ts))
+      (and (slot-boundp message 'replies)
+           (oref message replies)
+           (slack-ts message))))
+
+(defun slack-activity-feed--resolve-thread-ts (activity-message room team callback)
+  "Call CALLBACK with the thread timestamp of ACTIVITY-MESSAGE, or nil.
+ROOM and TEAM locate the message.  The Slack API omits `thread_ts'
+from message_reaction, at_user and similar Activity payloads, even
+for thread replies and parents.  Read it from the fetched or cached
+message when available; otherwise ask conversations.replies, which
+accepts any message timestamp and returns the message's thread_ts.
+Signal a user error when the message cannot be fetched."
+  (with-slots (ts thread-ts source-message) activity-message
+    (let ((known (or source-message
+                     (slack-activity-feed--cached-message ts room))))
+      (cond
+       (thread-ts (funcall callback thread-ts))
+       (known
+        (funcall callback (slack-activity-feed--message-thread-ts known)))
+       (t
+        (slack-conversations-replies
+         room ts team
+         :oldest ts
+         :inclusive "true"
+         :limit "1"
+         :after-success
+         (lambda (messages &rest _)
+           (if-let ((found (slack-activity-feed--find-message ts messages)))
+               (funcall callback
+                        (slack-activity-feed--message-thread-ts found))
+             (message "slack-activity-feed: message %s not found" ts)))
+         :on-error
+         (lambda (&rest _)
+           (message "slack-activity-feed: could not fetch message %s" ts))))))))
 
 (defun slack-activity-feed--mark-read (team)
   "Mark the feed item at point read in TEAM.
