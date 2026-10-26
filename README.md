@@ -471,6 +471,11 @@ Some terminology in the `slack-` functions:
   - reconnection after a long disconnect (laptop sleep) falls back to
     a fresh authorization instead of retrying Slack's expired
     reconnect URL for hours
+  - reconnecting no longer hammers Slack into rate limiting: the attempt
+    count and backoff reset only when Slack says hello on the new
+    connection, not when a socket that Slack then refuses opens; a 429's
+    Retry-After is honored; and a failed first authorization is retried
+    with the same backoff instead of leaving the team disconnected
   - reconnect timers keep a reload-stable method signature, so rebuilding
     the package no longer leaves an older method that schedules the numeric
     backoff delay as though it were a callback function

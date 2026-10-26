@@ -4599,6 +4599,121 @@ the operation indexes in terminal callback order."
               (list 2 nil #'slack-ws--reconnect (list "T99999"))))
       (should (= 4 (oref ws reconnect-after-sec))))))
 
+;; A refused or rate-limited connection can still open the socket, so only
+;; Slack's hello may reset the reconnect state.
+(ert-deftest slack-test-ws-hello-resets-reconnect-state ()
+  "Reset the attempt count and backoff on hello, not on socket open."
+  (slack-test-setup
+    (let ((ws (make-instance 'slack-team-ws :url "wss://example.test/"))
+          on-open)
+      (oset team ws ws)
+      (oset ws reconnect-count 5)
+      (oset ws reconnect-after-sec 64)
+      (cl-letf (((symbol-function 'websocket-open)
+                 (cl-function
+                  (lambda (_url &key ((:on-open open)) &allow-other-keys)
+                    (setq on-open open)
+                    'conn)))
+                ((symbol-function 'slack-ws-set-connect-timeout-timer) #'ignore)
+                ((symbol-function 'slack-url-cookie-store) #'ignore)
+                ((symbol-function 'slack-log) #'ignore))
+        (slack-ws-open ws team :ws-url "wss://example.test/")
+        (funcall on-open 'conn)
+        (should (oref ws connected))
+        (should (= 5 (oref ws reconnect-count)))
+        (should (= 64 (oref ws reconnect-after-sec)))
+        (cl-letf (((symbol-function 'slack-ws-set-ping-timer) #'ignore)
+                  ((symbol-function 'slack-counts-update) #'ignore)
+                  ((symbol-function 'run-with-timer) #'ignore))
+          (slack-ws-on-message
+           ws (make-websocket-frame :opcode 'text :payload "{\"type\":\"hello\"}"
+                                    :completep t)
+           team))
+        (should (= 0 (oref ws reconnect-count)))
+        (should (= 2 (oref ws reconnect-after-sec)))))))
+
+(ert-deftest slack-test-ws-reconnect-honors-min-delay ()
+  "Wait at least the requested delay, then keep backing off from it."
+  (slack-test-setup
+    (let ((ws (make-instance 'slack-team-ws))
+          scheduled)
+      (oset team ws ws)
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (delay &rest _) (setq scheduled delay) 'timer))
+                ((symbol-function 'slack-log) #'ignore))
+        (slack-ws-reconnect ws team 30)
+        (should (= 30 scheduled))
+        (should (= 60 (oref ws reconnect-after-sec)))
+        (slack-ws-reconnect ws team 5)
+        (should (= 60 scheduled))))))
+
+(ert-deftest slack-test-request-retry-after ()
+  "Read Retry-After from a response, tolerating its absence."
+  (should (= 30 (slack-request-retry-after
+                 (make-request-response
+                  :-raw-header "HTTP/1.1 429 Too Many Requests\nRetry-After: 30\n"))))
+  (should-not (slack-request-retry-after
+               (make-request-response :-raw-header "HTTP/1.1 500 Error\n")))
+  (should-not (slack-request-retry-after nil)))
+
+(ert-deftest slack-test-reconnect-authorize-error-honors-retry-after ()
+  "Pass a rate-limited reconnect's Retry-After on to the next attempt."
+  (slack-test-setup
+    (let ((ws (make-instance 'slack-team-ws))
+          min-delay)
+      (oset team ws ws)
+      (puthash "T99999" (oref team token) slack-tokens-by-id)
+      (puthash (oref team token) team slack-teams-by-token)
+      (cl-letf (((symbol-function 'slack-ws--close) #'ignore)
+                ((symbol-function 'slack-ws-use-reconnect-url-p) #'ignore)
+                ((symbol-function 'slack-authorize)
+                 (lambda (_team error-callback _success)
+                   (funcall error-callback
+                            :error-thrown '(error http 429)
+                            :symbol-status 'error
+                            :response (make-request-response
+                                       :-raw-header "HTTP/1.1 429\nRetry-After: 45\n"))))
+                ((symbol-function 'slack-ws-reconnect)
+                 (lambda (_ws _team &optional delay) (setq min-delay delay)))
+                ((symbol-function 'slack-log) #'ignore))
+        (slack-ws--reconnect "T99999"))
+      (should (= 45 min-delay)))))
+
+(ert-deftest slack-test-first-authorize-failure-retries ()
+  "Retry a failed first authorization with backoff, and only while wanted."
+  (slack-test-setup
+    (let ((ws (make-instance 'slack-team-ws))
+          scheduled authorized)
+      (oset team ws ws)
+      (puthash (oref team token) team slack-teams-by-token)
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (delay _repeat fn &rest args)
+                   (setq scheduled (list delay fn args))
+                   'timer))
+                ((symbol-function 'slack-request)
+                 (lambda (req &rest _)
+                   (setq authorized t)
+                   (funcall (oref req error)
+                            :error-thrown '(error http 429)
+                            :symbol-status 'error
+                            :response (make-request-response
+                                       :-raw-header "HTTP/1.1 429\nRetry-After: 20\n"))
+                   req))
+                ((symbol-function 'message) #'ignore)
+                ((symbol-function 'slack-log) #'ignore))
+        (slack-authorize team)
+        (should authorized)
+        (should (equal scheduled (list 20 #'slack-authorize--retry (list team))))
+        (should (= 1 (oref ws reconnect-count)))
+        (setq authorized nil)
+        (oset ws inhibit-reconnection t)
+        (slack-authorize--retry team)
+        (should-not authorized)
+        (oset ws inhibit-reconnection nil)
+        (remhash (oref team token) slack-teams-by-token)
+        (slack-authorize--retry team)
+        (should-not authorized)))))
+
 (ert-deftest slack-test-ws-on-timeout-tolerates-missing-team ()
   (cl-letf (((symbol-function 'slack-team-find) (lambda (_id) nil)))
     (slack-ws-on-timeout "T-GONE")))

@@ -103,9 +103,7 @@ WS is the ws argument."
         ((on-message (_websocket frame)
            (slack-ws-on-message ws frame team))
          (handle-on-open (_websocket)
-           (oset ws reconnect-count 0)
            (oset ws connected t)
-           (slack-ws-reconnect-reset-backoff ws)
            (slack-log "WebSocket on-open"
                       team :level 'debug)
            (when (functionp on-open)
@@ -307,11 +305,13 @@ Provide AFTER-SUCCESS to run a side effect."
       team
       :type "POST"
       :success #'on-success
-      :error (lambda (&rest _args)
-               (let ((ws (oref team ws)))
-                 ;; sometimes there seems to be a network connectivity that breaks reconnection at this point
-                 (slack-ws--close ws team)
-                 (slack-ws-reconnect ws team)))))))
+      :error (cl-function
+              (lambda (&key response &allow-other-keys)
+                (let ((ws (oref team ws)))
+                  ;; sometimes there seems to be a network connectivity that breaks reconnection at this point
+                  (slack-ws--close ws team)
+                  (slack-ws-reconnect ws team
+                                      (slack-request-retry-after response)))))))))
 
 
 (defun slack-ws-abort-reconnect (team-id)
@@ -491,12 +491,13 @@ This also closes unnecessary buffers and refresh message buffer contents."
   (let* ((team (slack-team-find team-id))
          (ws (oref team ws)))
     (cl-labels
-        ((on-authorize-error (&key error-thrown symbol-status &allow-other-keys)
+        ((on-authorize-error (&key error-thrown symbol-status response
+                                   &allow-other-keys)
            (slack-log (format "Reconnect Failed: %s, %s"
                               error-thrown
                               symbol-status)
                       team)
-           (slack-ws-reconnect ws team))
+           (slack-ws-reconnect ws team (slack-request-retry-after response)))
          (on-authorize-success (data)
            (let ((team-data (plist-get data :team))
                  (self-data (plist-get data :self)))
@@ -528,14 +529,19 @@ This also closes unnecessary buffers and refresh message buffer contents."
                      team
                      :level 'warn))))))
 
-(cl-defmethod slack-ws-reconnect ((ws slack-team-ws) team)
+(cl-defmethod slack-ws-reconnect ((ws slack-team-ws) team &optional min-delay)
   "Reconnect if `reconnect-count' does not exceed `reconnect-count-max'.
 Uses exponential backoff: delay doubles each attempt (capped at
-`reconnect-after-sec-max'), resets on successful reconnection.
+`reconnect-after-sec-max'), resets when Slack says hello on a new
+connection.  Wait at least MIN-DELAY seconds when it is non-nil, as
+when Slack's Retry-After header asks for that.
 TEAM is one of `slack-teams'.
 WS is the ws argument."
   (unless (or (oref ws inhibit-reconnection)
               (null (slack-team-id team)))
+    (when min-delay
+      (oset ws reconnect-after-sec
+            (max min-delay (oref ws reconnect-after-sec))))
     (let ((delay (oref ws reconnect-after-sec)))
       (slack-log (format "Scheduling reconnect in %s seconds" delay)
                  team :level 'info)
@@ -602,6 +608,10 @@ WS is the ws argument."
          ((string= type "pong")
           (slack-ws-handle-pong ws decoded-payload team))
          ((string= type "hello")
+          ;; Only Slack's hello proves the connection works; an opened
+          ;; socket can still be refused, e.g. while rate limited.
+          (oset ws reconnect-count 0)
+          (slack-ws-reconnect-reset-backoff ws)
           (slack-ws-cancel-connect-timeout-timer ws)
           (slack-ws-cancel-reconnect-timer ws)
           (slack-cancel-abandon-reconnect-notice)
@@ -1231,12 +1241,14 @@ accepts."
                       (oref team name) error-thrown)
              (slack-log (format "Authorize Failed: %s" error-thrown)
                         team)
-             (when (functionp error-callback)
-               (funcall error-callback
-                        :error-thrown error-thrown
-                        :symbol-status symbol-status
-                        :response response
-                        :data data)))
+             (if (functionp error-callback)
+                 (funcall error-callback
+                          :error-thrown error-thrown
+                          :symbol-status symbol-status
+                          :response response
+                          :data data)
+               (slack-authorize-retry-later
+                team (slack-request-retry-after response))))
            (on-success (&key data &allow-other-keys)
              (oset team authorize-request nil)
              (slack-request-handle-error
@@ -1288,6 +1300,30 @@ accepts."
                          :error #'on-error
                          :no-retry t))))
           (oset team authorize-request request))))))
+
+(defun slack-authorize-retry-later (team &optional min-delay)
+  "Schedule another `slack-authorize' of TEAM after its authorization failed.
+This covers the first authorization, which has no reconnect handler of its
+own.  Use the websocket's backoff and attempt limit, waiting at least
+MIN-DELAY seconds when it is non-nil."
+  (let ((ws (oref team ws)))
+    (unless (or (oref ws inhibit-reconnection)
+                (slack-ws-reconnect-count-exceed-p ws))
+      (slack-ws-inc-reconnect-count ws)
+      (when min-delay
+        (oset ws reconnect-after-sec
+              (max min-delay (oref ws reconnect-after-sec))))
+      (slack-log (format "Retrying authorization in %s seconds"
+                         (oref ws reconnect-after-sec))
+                 team :level 'info)
+      (slack-ws-set-reconnect-timer ws #'slack-authorize--retry team)
+      (slack-ws-reconnect-backoff ws))))
+
+(defun slack-authorize--retry (team)
+  "Authorize TEAM again unless it was unregistered or stopped meanwhile."
+  (when (and (eq (slack-team-find-by-token (oref team token)) team)
+             (not (oref (oref team ws) inhibit-reconnection)))
+    (slack-authorize team)))
 
 (defun slack-conversations-list-update-quick (&optional team)
   "Like `slack-conversations-list-update' but uses userboot endpoint.
