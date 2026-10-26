@@ -181,6 +181,12 @@ THIS is the slack-request-request instance."
        (equal (oref this params)
               (oref other params))))
 
+(defun slack-request-retry-after (response)
+  "Return the seconds RESPONSE's Retry-After header asks for, or nil."
+  (when-let* ((response)
+              (value (request-response-header response "retry-after")))
+    (max 1 (string-to-number value))))
+
 (cl-defmethod slack-request-retry-request ((req slack-request-request) retry-after)
   "Reschedule request REQ to execute after RETRY-AFTER seconds and requeue it."
   (oset req execute-at (+ retry-after (time-to-seconds)))
