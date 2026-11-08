@@ -52,6 +52,7 @@
     ("n r" "rooms" slack-select-rooms)
     ("n u" "unread rooms" slack-select-unread-rooms)
     ("n a" "activity feed" slack-activity-feed-show)
+    ("n A" "activity feed (all workspaces)" slack-activity-feed-show-all)
     ("n s" "saved items" slack-saved-items)
     ("n m" "scheduled messages" slack-scheduled-messages-show)
     ""

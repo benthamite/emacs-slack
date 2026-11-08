@@ -305,6 +305,18 @@ Some terminology in the `slack-` functions:
     threads indicator only lights for threads you are subscribed to;
     @-name matching treats names as literal text (a name with a dot no
     longer false-positives)
+- `slack-activity-feed-show-all`
+  - show the Activity feed of every connected workspace in one buffer,
+    newest first, with entries from all workspaces interleaved by time and
+    each header prefixed with its workspace name
+  - commands on an entry, such as opening it or marking it read, act in that
+    entry's own workspace; <kbd>g</kbd> and <kbd>u</kbd> reload every
+    workspace
+  - each workspace is paginated separately, so entries older than the point
+    every workspace with more pages has reached stay hidden until loading
+    more reveals them in order
+  - a workspace whose Activity fails to load is named at the top of the
+    buffer while the others still display
 - `slack-saved-items`
   - show saved messages and cache message data returned by Slack so the buffer
     can render newly fetched saved items immediately

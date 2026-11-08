@@ -2076,7 +2076,7 @@ https://api.slack.com/changelog/2019-09-what-they-see-is-what-you-get-and-more-a
               (cl-letf (((symbol-function 'force-mode-line-update)
                          (lambda (&rest _) nil)))
                 (slack-activity-feed--on-marked-read
-                 feed-buffer source-buffer (point) message-ts)))
+                 team feed-buffer source-buffer (point) message-ts)))
             (should-not (oref visible-activity is-unread))
             (should-not (oref cached-activity is-unread))
             (should (= 1 slack-unread-count))
@@ -2137,7 +2137,7 @@ https://api.slack.com/changelog/2019-09-what-they-see-is-what-you-get-and-more-a
               (cl-letf (((symbol-function 'force-mode-line-update)
                          (lambda (&rest _) nil)))
                 (slack-activity-feed--on-marked-read
-                 feed-buffer source-buffer (point) message-ts)))
+                 team feed-buffer source-buffer (point) message-ts)))
             (should-not
              (plist-get (slack-activity-feed--cache-get team) :activities)))
         (kill-buffer source-buffer)))))
@@ -11969,6 +11969,237 @@ USER defaults to the fixture user's id."
       (should-not no-request)
       (should-not swallowed)
       (should-not reclassified))))
+
+;;; All-workspaces Activity Feed
+
+(defun slack-test--all-feed-team (id name channel-id)
+  "Return a registered test team ID called NAME with channel CHANNEL-ID."
+  (let* ((channel (make-instance 'slack-channel :id channel-id
+                                 :name (concat "chan-" name)))
+         (token (concat "xoxb-" id))
+         (team (make-instance 'slack-team
+                              :id id :token token :name name
+                              :self-id "U38383838"
+                              :channels (let ((h (make-hash-table :test 'equal)))
+                                          (puthash channel-id channel h)
+                                          h))))
+    (puthash token team slack-teams-by-token)
+    (puthash id token slack-tokens-by-id)
+    team))
+
+(defun slack-test--all-feed-item (feed-ts channel ts)
+  "Return an activity.feed API item at FEED-TS for message TS in CHANNEL."
+  (list :feed_ts feed-ts :is_unread t :key (concat "k" feed-ts)
+        :item (list :type "at_user"
+                    :message (list :ts ts :channel channel))))
+
+(defun slack-test--all-feed-source (team-id feed-times cursor reached)
+  "Return an all-workspaces source entry for TEAM-ID.
+FEED-TIMES are the feed timestamps of its entries; CURSOR and
+REACHED are its pagination state."
+  (cons team-id
+        (list :activities
+              (mapcar (lambda (feed-ts)
+                        (slack-activity-feed--parse-item
+                         (slack-test--all-feed-item feed-ts "C1" feed-ts)))
+                      feed-times)
+              :cursor cursor
+              :reached reached)))
+
+(defun slack-test--all-feed-times (activities)
+  "Return the feed timestamps of ACTIVITIES."
+  (mapcar (lambda (activity) (oref activity feed-ts)) activities))
+
+(ert-deftest slack-test-activity-feed-all-interleaves-by-time ()
+  "Entries from different workspaces interleave newest first."
+  (let ((sources (list (slack-test--all-feed-source "TA" '("50" "30" "10") nil 10)
+                       (slack-test--all-feed-source "TB" '("40" "20") nil 20))))
+    (should (equal '("50" "40" "30" "20" "10")
+                   (slack-test--all-feed-times
+                    (slack-activity-feed-all--visible-activities sources))))))
+
+(ert-deftest slack-test-activity-feed-all-hides-entries-below-cutoff ()
+  "Entries older than an unfinished workspace's reach stay hidden.
+Workspace B has more pages and has only reached time 35, so A's
+entries at 30 and 10 could still be preceded by unloaded B entries."
+  (let ((sources (list (slack-test--all-feed-source "TA" '("50" "30" "10") nil 10)
+                       (slack-test--all-feed-source "TB" '("40" "35") "next" 35))))
+    (should (= 35 (slack-activity-feed-all--cutoff sources)))
+    (should (equal '("50" "40" "35")
+                   (slack-test--all-feed-times
+                    (slack-activity-feed-all--visible-activities sources))))
+    (should (equal "TB" (car (slack-activity-feed-all--limiting-source sources))))))
+
+(ert-deftest slack-test-activity-feed-all-limiting-source-is-least-reached ()
+  "Load-more fetches from the workspace that has reached least far back."
+  (let ((sources (list (slack-test--all-feed-source "TA" '("50") "a" 50)
+                       (slack-test--all-feed-source "TB" '("60") "b" 60)
+                       (slack-test--all-feed-source "TC" '("70") nil 70))))
+    (should (equal "TB" (car (slack-activity-feed-all--limiting-source sources))))
+    (should (= 60 (slack-activity-feed-all--cutoff sources)))))
+
+(defmacro slack-test--with-all-feed (pages &rest body)
+  "Run BODY with two connected teams whose Activity requests use PAGES.
+PAGES maps (TEAM-ID . CURSOR) to an API response plist or `:error'.
+Bind `alpha', `beta' and `feed' (the all-workspaces buffer object)."
+  (declare (indent 1) (debug t))
+  `(let* ((slack-tokens-by-id (make-hash-table :test 'equal))
+          (slack-teams-by-token (make-hash-table :test 'equal))
+          (slack-activity-feed--all-buffer nil)
+          (slack-activity-feed-mode-show-only-unread nil)
+          (slack-activity-feed-render-batch-size 100)
+          (slack-buffer-function #'ignore)
+          (alpha (slack-test--all-feed-team "TA" "Alpha" "CA"))
+          (beta (slack-test--all-feed-team "TB" "Beta" "CB"))
+          (requests nil)
+          feed)
+     (ignore alpha beta)
+     (cl-letf (((symbol-function 'slack-team-connectedp) (lambda (_team) t))
+               ((symbol-function 'slack-activity-feed-request)
+                (lambda (team success &optional cursor on-error)
+                  (push (cons (oref team id) cursor) requests)
+                  (let ((page (cdr (assoc (cons (oref team id) cursor) ,pages))))
+                    (if (eq page :error)
+                        (funcall on-error)
+                      (funcall success page)))))
+               ((symbol-function 'slack-activity-feed--fetch-watched-activities)
+                (lambda (_team callback) (funcall callback nil)))
+               ((symbol-function 'slack-activity-feed--prefetch-rooms)
+                (lambda (_activities _team callback) (funcall callback)))
+               ((symbol-function 'slack-activity-feed--prefetch-messages)
+                (lambda (_activities _team callback &rest _) (funcall callback))))
+       (unwind-protect
+           (progn
+             (slack-activity-feed-show-all)
+             (setq feed slack-activity-feed--all-buffer)
+             ,@body)
+         (when (and feed (buffer-live-p (oref feed buf)))
+           (kill-buffer (oref feed buf)))))))
+
+(defun slack-test--all-feed-page (cursor &rest items)
+  "Return an activity.feed response with ITEMS and next CURSOR."
+  (list :items items :response_metadata (list :next_cursor cursor)))
+
+(defun slack-test--all-feed-entry (ts)
+  "Return the start of the entry body with TS in the current buffer."
+  (let ((pos (point-min)) found)
+    (while (and (not found) pos (< pos (point-max)))
+      (if (equal ts (get-text-property pos 'ts))
+          (setq found pos)
+        (setq pos (next-single-property-change pos 'ts))))
+    found))
+
+(defun slack-test--all-feed-headers (feed)
+  "Return the entry header lines of FEED's buffer, top to bottom."
+  (with-current-buffer (oref feed buf)
+    (let (headers)
+      (save-excursion
+        (goto-char (point-min))
+        (while (re-search-forward "^[ ●] \\(\\[[^]]+\\] .*\\)$" nil t)
+          (push (match-string-no-properties 1) headers)))
+      (nreverse headers))))
+
+(ert-deftest slack-test-activity-feed-all-renders-merged-labelled-rows ()
+  "The all-workspaces feed shows every workspace, newest first, labelled."
+  (slack-test--with-all-feed
+      (list (cons '("TA") (slack-test--all-feed-page
+                           nil
+                           (slack-test--all-feed-item "300" "CA" "300")
+                           (slack-test--all-feed-item "100" "CA" "100")))
+            (cons '("TB") (slack-test--all-feed-page
+                           nil
+                           (slack-test--all-feed-item "200" "CB" "200"))))
+    (should (equal "*slack: All Workspaces Activity Feed*"
+                   (buffer-name (oref feed buf))))
+    (should (equal '("[Alpha] Mentioned in #chan-Alpha"
+                     "[Beta] Mentioned in #chan-Beta"
+                     "[Alpha] Mentioned in #chan-Alpha")
+                   (slack-test--all-feed-headers feed)))
+    (with-current-buffer (oref feed buf)
+      (goto-char (slack-test--all-feed-entry "200"))
+      (should (eq beta (slack-buffer-team feed)))
+      (should (equal "CB" (oref (slack-buffer-room feed) id)))
+      (goto-char (slack-test--all-feed-entry "100"))
+      (should (eq alpha (slack-buffer-team feed))))))
+
+(ert-deftest slack-test-activity-feed-all-load-more-reveals-in-order ()
+  "Loading more fetches the limiting workspace and keeps time order."
+  (slack-test--with-all-feed
+      (list (cons '("TA") (slack-test--all-feed-page
+                           nil
+                           (slack-test--all-feed-item "500" "CA" "500")
+                           (slack-test--all-feed-item "100" "CA" "100")))
+            (cons '("TB") (slack-test--all-feed-page
+                           "b2"
+                           (slack-test--all-feed-item "400" "CB" "400")))
+            (cons '("TB" . "b2") (slack-test--all-feed-page
+                                  nil
+                                  (slack-test--all-feed-item "300" "CB" "300"))))
+    ;; Alpha's entry at 100 waits until Beta's next page is loaded.
+    (should (equal '("[Alpha] Mentioned in #chan-Alpha"
+                     "[Beta] Mentioned in #chan-Beta")
+                   (slack-test--all-feed-headers feed)))
+    (should (slack-buffer-has-next-page-p feed))
+    (with-current-buffer (oref feed buf)
+      (slack-buffer-load-more feed)
+      (should-not slack-buffer--loading-more-p))
+    (should (member '("TB" . "b2") requests))
+    (should-not (slack-buffer-has-next-page-p feed))
+    (should (equal '("500" "400" "300" "100")
+                   (slack-test--all-feed-times
+                    (oref (oref feed activity-feed) activities))))
+    (should (equal '("[Alpha] Mentioned in #chan-Alpha"
+                     "[Beta] Mentioned in #chan-Beta"
+                     "[Beta] Mentioned in #chan-Beta"
+                     "[Alpha] Mentioned in #chan-Alpha")
+                   (slack-test--all-feed-headers feed)))))
+
+(ert-deftest slack-test-activity-feed-all-reports-failed-workspace ()
+  "A failing workspace is named while the others still render."
+  (slack-test--with-all-feed
+      (list (cons '("TA") :error)
+            (cons '("TB") (slack-test--all-feed-page
+                           nil
+                           (slack-test--all-feed-item "200" "CB" "200"))))
+    (should (equal '("[Beta] Mentioned in #chan-Beta")
+                   (slack-test--all-feed-headers feed)))
+    (with-current-buffer (oref feed buf)
+      (goto-char (point-min))
+      (should (looking-at "Could not load Activity from: Alpha")))))
+
+(ert-deftest slack-test-activity-feed-all-open-uses-row-workspace ()
+  "Opening an entry marks it read and opens it in its own workspace."
+  (slack-test--with-all-feed
+      (list (cons '("TA") (slack-test--all-feed-page
+                           nil (slack-test--all-feed-item "300" "CA" "300")))
+            (cons '("TB") (slack-test--all-feed-page
+                           nil (slack-test--all-feed-item "200" "CB" "200"))))
+    (let (opened marked-team)
+      (cl-letf (((symbol-function 'slack-open-message)
+                 (lambda (team room &rest _) (setq opened (list team room))))
+                ((symbol-function 'slack-activity-feed--mark-read)
+                 (lambda (team) (setq marked-team team)))
+                ((symbol-function 'slack-activity-feed--resolve-thread-ts)
+                 (lambda (_message _room _team callback)
+                   (funcall callback nil))))
+        (with-current-buffer (oref feed buf)
+          (goto-char (slack-test--all-feed-entry "200"))
+          (slack-feed-open-at-point)))
+      (should (eq beta marked-team))
+      (should (eq beta (car opened)))
+      (should (equal "CB" (oref (cadr opened) id))))))
+
+(ert-deftest slack-test-activity-feed-all-refresh-reloads-every-workspace ()
+  "Refreshing the all-workspaces buffer reloads it, not one workspace."
+  (slack-test--with-all-feed
+      (list (cons '("TA") (slack-test--all-feed-page nil))
+            (cons '("TB") (slack-test--all-feed-page nil)))
+    (setq requests nil)
+    (with-current-buffer (oref feed buf)
+      (slack-activity-feed-refresh))
+    (should (equal '(("TA") ("TB")) (sort (copy-sequence requests)
+                                          (lambda (a b) (string< (car a) (car b))))))
+    (should (eq feed slack-activity-feed--all-buffer))))
 
 (if noninteractive
     (ert-run-tests-batch-and-exit)

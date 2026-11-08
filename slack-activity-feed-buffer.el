@@ -101,7 +101,7 @@ without its leading #."
   (message (if slack-activity-feed-mode-show-only-unread
                "Showing unread only..."
              "Showing all activity..."))
-  (slack-activity-feed-show))
+  (slack-activity-feed-refresh))
 
 (defun slack-activity-feed--jbool (jf)
   "Return nil if JF is JSON false, t otherwise."
@@ -536,11 +536,21 @@ EXPECTED-GENERATION, when non-nil, rejects a stale asynchronous write."
               (and new (slack-activity-feed--activity-keys
                        (plist-get new :activities))))))
 
+(defvar slack-activity-feed--all-buffer nil
+  "The all-workspaces Activity Feed buffer object, or nil.")
+
+(defun slack-activity-feed--team-buffers (team)
+  "Return the Activity Feed buffer objects that can show TEAM's entries.
+These are TEAM's own feed buffer and the all-workspaces feed buffer."
+  (delq nil (list (slack-buffer-find 'slack-activity-feed-buffer team)
+                  slack-activity-feed--all-buffer)))
+
 (defun slack-activity-feed--visible-p (team)
-  "Return non-nil when TEAM's Activity Feed buffer is visible."
-  (slack-if-let* ((buffer (slack-buffer-find 'slack-activity-feed-buffer team))
-                  (buf (and (slot-boundp buffer 'buf) (oref buffer buf))))
-      (get-buffer-window buf t)))
+  "Return non-nil when a buffer showing TEAM's Activity Feed is visible."
+  (cl-some (lambda (buffer)
+             (when-let* ((buf (and (slot-boundp buffer 'buf) (oref buffer buf))))
+               (and (buffer-live-p buf) (get-buffer-window buf t))))
+           (slack-activity-feed--team-buffers team)))
 
 (defun slack-activity-feed--selected-team ()
   "Return the Activity Feed buffer team or select the current Slack team."
@@ -825,28 +835,38 @@ Unlike single-room buffers, the activity feed shows messages from
 many rooms.  The room is resolved from text properties at or near
 point.  As a last resort, the TS at point is matched against the
 cached activity list to recover the channel."
-  (let* ((team (slack-buffer-team this))
+  (let* ((team (or (slack-activity-feed--team-at (point))
+                   (slack-buffer-team this)))
          (room-id (or (slack-activity-feed--room-id-at (point))
                       (slack-activity-feed--room-id-from-ts
                        this (get-text-property (point) 'ts)))))
-    (when room-id
+    (when (and room-id team)
       (slack-room-find room-id team))))
 
-(defun slack-activity-feed--room-id-at (pos)
-  "Return room-id from text properties at or near POS.
+(defun slack-activity-feed--property-at (pos property)
+  "Return text PROPERTY from POS or the nearest entry text around it.
 Checks POS itself, the current line, then searches backward and
 forward by property boundaries."
-  (or (get-text-property pos 'room-id)
+  (or (get-text-property pos property)
       (save-excursion
         (goto-char pos)
         (cl-loop for i from (pos-bol) to (pos-eol)
-                 for rid = (get-text-property i 'room-id)
-                 if rid return rid))
-      (let ((prev (previous-single-property-change pos 'room-id)))
+                 for value = (get-text-property i property)
+                 if value return value))
+      (let ((prev (previous-single-property-change pos property)))
         (and prev (> prev (point-min))
-             (get-text-property (1- prev) 'room-id)))
-      (let ((next (next-single-property-change pos 'room-id)))
-        (and next (get-text-property next 'room-id)))))
+             (get-text-property (1- prev) property)))
+      (let ((next (next-single-property-change pos property)))
+        (and next (get-text-property next property)))))
+
+(defun slack-activity-feed--room-id-at (pos)
+  "Return room-id from text properties at or near POS."
+  (slack-activity-feed--property-at pos 'room-id))
+
+(defun slack-activity-feed--team-at (pos)
+  "Return the Slack team recorded on the feed entry at or near POS."
+  (when-let* ((id (slack-activity-feed--property-at pos 'team-id)))
+    (slack-team-find id)))
 
 (defun slack-activity-feed--room-id-from-ts (buffer ts)
   "Look up the channel for TS from BUFFER's cached activity list.
@@ -1070,7 +1090,17 @@ Eagerly resolves the emoji shortcode to Unicode when available."
   ((is-unread :initarg :is-unread :type boolean)
    (feed-ts :initarg :feed-ts :type string)
    (feed-key :initarg :feed-key :initform nil :type (or null string))
+   (team-id :initarg :team-id :initform nil :type (or null string)
+            :documentation "Workspace of this entry, when known.
+The all-workspaces feed sets it; per-workspace feeds leave it nil
+and use their buffer's team.")
    (item :initarg :item :type activity-item)))
+
+(defun slack-activity-feed--activity-team (buffer activity)
+  "Return the Slack team of ACTIVITY shown in feed BUFFER."
+  (or (when-let* ((id (oref activity team-id)))
+        (slack-team-find id))
+      (slack-buffer-team buffer)))
 
 (defun slack-activity-feed--activity-message-string (activity team)
   "Return ACTIVITY's message body string for TEAM."
@@ -1100,12 +1130,13 @@ Eagerly resolves the emoji shortcode to Unicode when available."
   "Replace the message with TS in THIS buffer.
 Resolves the room from text properties at the TS position,
 falling back to nearby positions if needed."
-  (slack-if-let* ((team (slack-buffer-team this))
-                  (buf (slack-buffer-buffer this)))
+  (slack-if-let* ((buf (slack-buffer-buffer this)))
     (with-current-buffer buf
       (let ((pos (text-property-any (point-min) (point-max) 'ts ts)))
         (when pos
-          (slack-if-let* ((room-id (slack-activity-feed--room-id-at pos))
+          (slack-if-let* ((team (or (slack-activity-feed--team-at pos)
+                                    (slack-buffer-team this)))
+                          (room-id (slack-activity-feed--room-id-at pos))
                           (room (slack-room-find room-id team))
                           (message (slack-room-find-message room ts)))
               (slack-buffer-replace this message)))))))
@@ -1113,10 +1144,14 @@ falling back to nearby positions if needed."
 (cl-defmethod slack-buffer-replace ((this slack-activity-feed-buffer) message)
   "Replace the rendered activity row body for MESSAGE in THIS buffer."
   (let* ((ts (slack-ts message))
+         (channel (and (slot-boundp message 'channel)
+                       (oref message channel)))
          (activity
           (cl-loop for activity in (oref (oref this activity-feed) activities)
                    for msg = (oref (oref activity item) message)
-                   when (equal (oref msg ts) ts)
+                   when (and (equal (oref msg ts) ts)
+                             (or (null channel)
+                                 (equal (oref msg channel) channel)))
                    return activity)))
     (when activity
       (let ((activity-message (oref (oref activity item) message)))
@@ -1126,7 +1161,7 @@ falling back to nearby positions if needed."
 
 (defun slack-activity-feed--replace-activity (feed-buffer activity)
   "Replace ACTIVITY's rendered row in FEED-BUFFER."
-  (let* ((team (slack-buffer-team feed-buffer))
+  (let* ((team (slack-activity-feed--activity-team feed-buffer activity))
          (item (oref activity item))
          (activity-message (oref item message))
          (ts (oref activity-message ts))
@@ -1148,7 +1183,7 @@ falling back to nearby positions if needed."
               (add-text-properties
                beg end
                (list 'ts ts
-                     'team-id (oref feed-buffer team-id)
+                     'team-id (oref team id)
                      'room-id (or room-id (oref activity-message channel))
                      'thread-ts (oref activity-message thread-ts)
                      'activity-type (oref item type)
@@ -1159,14 +1194,14 @@ falling back to nearby positions if needed."
   "Also update the activity feed buffer when a message changes.
 Resolves the room from the message's channel slot rather than
 relying on buffer text properties."
-  (slack-if-let* ((af-buffer (slack-buffer-find 'slack-activity-feed-buffer team))
-                  (buf (and (slot-boundp af-buffer 'buf) (oref af-buffer buf)))
-                  (live (buffer-live-p buf))
-                  (channel (oref this channel))
+  (slack-if-let* ((channel (oref this channel))
                   (room (slack-room-find channel team))
                   (message (slack-room-find-message room (slack-ts this))))
-      (with-current-buffer buf
-        (slack-buffer-replace af-buffer message))))
+      (dolist (af-buffer (slack-activity-feed--team-buffers team))
+        (when-let* ((buf (and (slot-boundp af-buffer 'buf) (oref af-buffer buf)))
+                   ((buffer-live-p buf)))
+          (with-current-buffer buf
+            (slack-buffer-replace af-buffer message))))))
 
 (defun slack-activity-feed--replace-buffer-messages (buffer messages)
   "Update BUFFER's live Activity Feed rows for fetched MESSAGES."
@@ -1248,10 +1283,18 @@ read item."
                 (setq changed t)))))))
     changed))
 
+(cl-defgeneric slack-activity-feed--row-label (buffer team)
+  "Return the text that prefixes TEAM's entry headers in feed BUFFER.")
+
+(cl-defmethod slack-activity-feed--row-label
+  ((_buffer slack-activity-feed-buffer) _team)
+  "Return no prefix: a single-workspace feed names its team in the buffer name."
+  "")
+
 (cl-defmethod slack-buffer-insert ((this slack-activity-feed-buffer) activity &rest _args)
   "Insert a rendered representation of THIS buffer into the current buffer.
 ACTIVITY is the activity argument."
-  (let* ((team (slack-buffer-team this))
+  (let* ((team (slack-activity-feed--activity-team this activity))
          (time (slack-ts-to-time (oref activity feed-ts)))
          (is-unread (oref activity is-unread))
          (item (oref activity item))
@@ -1288,9 +1331,12 @@ ACTIVITY is the activity argument."
                     (concat (propertize (if is-unread "\u25cf " "  ")
                                         'face (when is-unread
                                                 'slack-activity-unread-face))
-                            (propertize (concat type-prefix location)
+                            (propertize (concat
+                                         (slack-activity-feed--row-label this team)
+                                         type-prefix location)
                                         'face 'slack-search-result-message-header-face
                                         'room-id (or room-id channel)
+                                        'team-id (oref team id)
                                         'keymap slack-channel-button-keymap)))
                    (message-str
                     (slack-activity-feed--activity-message-string
@@ -1305,7 +1351,7 @@ ACTIVITY is the activity argument."
                  (slack-buffer--apply-message-keymap
                   (slack-buffer--render-native-emoji-string message-str))
                  'ts ts
-                 'team-id (oref this team-id)
+                 'team-id (oref team id)
                  'room-id (or room-id channel)
                  'thread-ts thread-ts
                  'activity-type type
@@ -1736,16 +1782,30 @@ Call AFTER-HYDRATION before finishing the current generation."
    (slack-activity-feed--selected-team) t))
 
 (defun slack-activity-feed-refresh ()
-  "Refresh and redisplay the Slack activity feed explicitly."
+  "Refresh and redisplay the Slack activity feed explicitly.
+In a feed buffer, reload that feed; elsewhere, show the selected
+workspace's feed."
   (interactive)
-  (slack-activity-feed--present
-   (slack-activity-feed--selected-team) t))
+  (if (and (boundp 'slack-current-buffer)
+           slack-current-buffer
+           (object-of-class-p slack-current-buffer
+                              'slack-activity-feed-buffer))
+      (slack-activity-feed--reload slack-current-buffer)
+    (slack-activity-feed--present
+     (slack-activity-feed--selected-team) t)))
+
+(cl-defgeneric slack-activity-feed--reload (buffer)
+  "Reload Activity Feed BUFFER from Slack.")
+
+(cl-defmethod slack-activity-feed--reload ((buffer slack-activity-feed-buffer))
+  "Reload the single-workspace Activity Feed BUFFER."
+  (slack-activity-feed--present (slack-buffer-team buffer) t))
 
 (cl-defmethod slack-feed--open ((buf slack-activity-feed-buffer) ts)
   "Open the activity feed entry at TS in BUF."
   (if-let* ((activity (slack-activity-feed--activity-from-ts buf ts))
             (room-id (get-text-property (point) 'room-id))
-            (team (slack-buffer-team buf))
+            (team (slack-activity-feed--activity-team buf activity))
             (room (slack-room-find room-id team)))
       (progn
         (slack-team-ensure-registered team)
@@ -1760,7 +1820,7 @@ Call AFTER-HYDRATION before finishing the current generation."
   "Open the activity feed thread at TS in BUF."
   (if-let* ((activity (slack-activity-feed--activity-from-ts buf ts))
             (msg (oref (oref activity item) message))
-            (team (slack-buffer-team buf))
+            (team (slack-activity-feed--activity-team buf activity))
             (room (slack-room-find (oref msg channel) team)))
       (progn
         (slack-team-ensure-registered team)
@@ -1848,7 +1908,7 @@ visual unread bullet on the header line get erased."
                       (slack-request-handle-error
                        (data "slack-activity-feed-mark-read")
                        (slack-activity-feed--on-marked-read
-                        feed-buffer source-buffer pos feed-ts))))))))
+                        team feed-buffer source-buffer pos feed-ts))))))))
      ((and channel ts)
       (when-let ((room (slack-room-find channel team)))
         ;; Watched-channel rows include already-read messages; marking
@@ -1858,7 +1918,7 @@ visual unread bullet on the header line get erased."
         (if (not (or (string= "0" (oref room last-read))
                      (string< (oref room last-read) ts)))
             (slack-activity-feed--on-marked-read
-             feed-buffer source-buffer pos feed-ts)
+             team feed-buffer source-buffer pos feed-ts)
           (slack-conversations-mark
            room team ts
            (lambda ()
@@ -1866,11 +1926,12 @@ visual unread bullet on the header line get erased."
                        (string< (oref room last-read) ts))
                (oset room last-read ts))
              (slack-activity-feed--on-marked-read
-              feed-buffer source-buffer pos feed-ts)
+              team feed-buffer source-buffer pos feed-ts)
              (slack-counts-update team)))))))))
 
-(defun slack-activity-feed--on-marked-read (feed-buffer source-buffer pos feed-ts)
-  "Reflect the server-confirmed mark-read for FEED-TS in FEED-BUFFER.
+(defun slack-activity-feed--on-marked-read
+    (team feed-buffer source-buffer pos feed-ts)
+  "Reflect TEAM's server-confirmed mark-read for FEED-TS in FEED-BUFFER.
 SOURCE-BUFFER is the buffer the user invoked the mark from; POS
 is the cursor position at invocation.  Flip the matching visible
 and cached `slack-activity' read state and erase the header bullet
@@ -1884,8 +1945,7 @@ for that entry."
           (setq changed t))))
     (when feed-buffer
       (setq changed
-            (or (slack-activity-feed--cache-mark-read
-                 (slack-buffer-team feed-buffer) feed-ts)
+            (or (slack-activity-feed--cache-mark-read team feed-ts)
                 changed)))
     (when changed
       (slack-activity-feed--decrement-unread-summary)))
@@ -1995,6 +2055,424 @@ async, so computing the key inside the callbacks would use the
      ;; one failing team freezes the modeline summary forever.
      (lambda (&rest _args)
        (funcall callback 0)))))
+
+;;; All-workspaces Activity Feed
+;;
+;; `slack-activity-feed-show-all' merges the Activity Feed of every
+;; connected workspace into one buffer, newest first.  Each workspace
+;; is paginated separately, so the merged list is only complete down
+;; to the oldest point that every workspace with more pages has
+;; reached; older loaded entries stay hidden until loading more pages
+;; reveals them in order.
+
+(defclass slack-activity-feed-all-buffer (slack-activity-feed-buffer)
+  ((sources :initform nil
+            :documentation "Alist of team ID to that workspace's page plist.
+Each plist holds :activities (every loaded entry), :cursor (the
+next-page cursor, or nil) and :reached (the oldest feed time the
+loaded Activity pages cover, or nil when unknown).")
+   (failed :initform nil
+           :documentation "Names of workspaces whose Activity failed to load.")
+   (mode :initform nil
+         :documentation "Value of `slack-activity-feed-mode-show-only-unread' at load.")
+   (generation :initform 0
+               :documentation "Load counter; callbacks of older loads compare against it."))
+  "Activity Feed buffer merging every connected workspace.")
+
+(defconst slack-activity-feed-all-buffer-name
+  "*slack: All Workspaces Activity Feed*"
+  "Name of the all-workspaces Activity Feed buffer.")
+
+(cl-defmethod slack-buffer-name
+  ((_class (subclass slack-activity-feed-all-buffer)) &optional _team)
+  "Return the all-workspaces Activity Feed buffer name."
+  slack-activity-feed-all-buffer-name)
+
+(cl-defmethod slack-buffer-name ((_this slack-activity-feed-all-buffer))
+  "Return the all-workspaces Activity Feed buffer name."
+  slack-activity-feed-all-buffer-name)
+
+(cl-defmethod slack-buffer-team ((this slack-activity-feed-all-buffer))
+  "Return the team of the entry at point in THIS buffer, or nil.
+Commands shared with room buffers (reactions, links, actions) ask
+the buffer for its team; here that is the workspace of the entry
+they act on."
+  (when-let* ((buf (and (slot-boundp this 'buf) (oref this buf)))
+             ((buffer-live-p buf)))
+    (with-current-buffer buf
+      (slack-activity-feed--team-at (point)))))
+
+(cl-defmethod slack-team-set-buffer ((this slack-activity-feed-all-buffer))
+  "Register THIS as the all-workspaces Activity Feed buffer."
+  (setq slack-activity-feed--all-buffer this))
+
+(cl-defmethod slack-buffer-create-kill-hook ((this slack-activity-feed-all-buffer))
+  "Return a `kill-buffer-hook' that unregisters THIS."
+  (lambda ()
+    (when (eq slack-activity-feed--all-buffer this)
+      (setq slack-activity-feed--all-buffer nil))))
+
+(cl-defmethod slack-activity-feed--row-label
+  ((_buffer slack-activity-feed-all-buffer) team)
+  "Return TEAM's name in brackets."
+  (format "[%s] " (slack-team-name team)))
+
+(cl-defmethod slack-activity-feed--reload ((buffer slack-activity-feed-all-buffer))
+  "Reload every workspace in the all-workspaces feed BUFFER."
+  (slack-activity-feed-all--load buffer))
+
+(defun slack-activity-feed--feed-time (activity)
+  "Return ACTIVITY's feed time as a number."
+  (string-to-number (oref activity feed-ts)))
+
+(defun slack-activity-feed-all--more-p (source)
+  "Return non-nil when workspace page plist SOURCE has more pages."
+  (let ((cursor (plist-get source :cursor)))
+    (and cursor (not (string-empty-p cursor)))))
+
+(defun slack-activity-feed-all--cutoff (sources)
+  "Return the feed time down to which the merged SOURCES are complete.
+A workspace with more pages may still hold entries newer than an
+older entry already loaded from another workspace, so the merged
+list is complete only down to the newest of the points those
+workspaces have reached.  Return nil when none has more pages."
+  (let ((reached (cl-loop for (_id . source) in sources
+                          when (and (slack-activity-feed-all--more-p source)
+                                    (plist-get source :reached))
+                          collect (plist-get source :reached))))
+    (when reached
+      (apply #'max reached))))
+
+(defun slack-activity-feed-all--visible-activities (sources)
+  "Return the entries of SOURCES that can be shown, newest first."
+  (let ((cutoff (slack-activity-feed-all--cutoff sources)))
+    (cl-remove-if
+     (lambda (activity)
+       (and cutoff (< (slack-activity-feed--feed-time activity) cutoff)))
+     (sort (cl-loop for (_id . source) in sources
+                    append (copy-sequence (plist-get source :activities)))
+           (lambda (a b)
+             (> (slack-activity-feed--feed-time a)
+                (slack-activity-feed--feed-time b)))))))
+
+(defun slack-activity-feed-all--limiting-source (sources)
+  "Return the entry of SOURCES whose next page limits the merged list.
+That is the workspace with more pages that has reached the least far
+back, or nil when no workspace has more pages."
+  (let (best)
+    (pcase-dolist (`(,id . ,source) sources)
+      (when (and (slack-activity-feed-all--more-p source)
+                 (or (null best)
+                     (> (or (plist-get source :reached) most-positive-fixnum)
+                        (or (plist-get (cdr best) :reached)
+                            most-positive-fixnum))))
+        (setq best (cons id source))))
+    best))
+
+(defun slack-activity-feed-all--teams ()
+  "Return the connected Slack teams, sorted by name."
+  (let ((teams (cl-remove-if-not #'slack-team-connectedp
+                                 (hash-table-values slack-teams-by-token))))
+    (mapc #'slack-team-ensure-registered teams)
+    (sort teams (lambda (a b)
+                  (string< (slack-team-name a) (slack-team-name b))))))
+
+(defun slack-activity-feed-all--by-team (activities)
+  "Return ACTIVITIES grouped into an alist of team to entries."
+  (cl-loop for (id . group) in (seq-group-by
+                                (lambda (activity) (oref activity team-id))
+                                activities)
+           for team = (and id (slack-team-find id))
+           when team collect (cons team group)))
+
+(defun slack-activity-feed-all--fetch-page (team mode cursor callback)
+  "Fetch TEAM's Activity page at CURSOR for the all-workspaces feed.
+MODE is the value of `slack-activity-feed-mode-show-only-unread' to
+fetch with.  Call CALLBACK with a plist of :activities, :cursor and
+:reached, or with nil when the request fails.  The first page (nil
+CURSOR) also includes TEAM's watched-channel entries."
+  (let ((team-id (oref team id))
+        (slack-activity-feed-mode-show-only-unread mode))
+    (cl-labels
+        ((deliver (page-activities extra-activities next-cursor)
+           (condition-case err
+               (let ((activities
+                      (let ((slack-activity-feed-mode-show-only-unread mode))
+                        (slack-activity-feed--filter-mode-activities
+                         (slack-activity-feed--merge-activities
+                          page-activities extra-activities)))))
+                 (dolist (activity activities)
+                   (oset activity team-id team-id))
+                 (funcall callback
+                          (list :activities activities
+                                :cursor next-cursor
+                                :reached
+                                (when page-activities
+                                  (apply #'min
+                                         (mapcar #'slack-activity-feed--feed-time
+                                                 page-activities))))))
+             (error
+              (message "slack-activity-feed: %s page error: %S"
+                       (slack-team-name team) err)
+              (funcall callback nil))))
+         (on-data (data)
+           (let ((page-activities
+                  (condition-case err
+                      (mapcar #'slack-activity-feed--parse-item
+                              (plist-get data :items))
+                    (error
+                     (message "slack-activity-feed: %s parse error: %S"
+                              (slack-team-name team) err)
+                     :failed)))
+                 (next-cursor (plist-get (plist-get data :response_metadata)
+                                         :next_cursor)))
+             (cond
+              ((eq page-activities :failed) (funcall callback nil))
+              (cursor (deliver page-activities nil next-cursor))
+              (t (slack-activity-feed--fetch-watched-activities
+                  team
+                  (lambda (extra-activities)
+                    (deliver page-activities extra-activities
+                             next-cursor))))))))
+      (slack-activity-feed-request
+       team #'on-data cursor
+       (lambda (&rest _) (funcall callback nil))))))
+
+(defun slack-activity-feed-all--current-p (buffer generation)
+  "Return non-nil when BUFFER is live and still on load GENERATION."
+  (and (= generation (oref buffer generation))
+       (buffer-live-p (oref buffer buf))))
+
+(defun slack-activity-feed-all--set-status (buffer text)
+  "Show TEXT as BUFFER's status line, or remove the line when TEXT is nil."
+  (when (buffer-live-p (oref buffer buf))
+    (with-current-buffer (oref buffer buf)
+      (save-excursion
+        (slack-buffer-remove-page-status buffer)
+        (when text
+          (let ((inhibit-read-only t))
+            (goto-char (point-min))
+            (insert (propertize (concat text "\n")
+                                'slack-page-status 'status))))))))
+
+(defun slack-activity-feed-all--status-text (buffer)
+  "Return BUFFER's status line after a load, or nil."
+  (when-let* ((failed (oref buffer failed)))
+    (format "Could not load Activity from: %s"
+            (string-join (reverse failed) ", "))))
+
+(defun slack-activity-feed-all--prefetch-rooms (activities callback)
+  "Prefetch the rooms of ACTIVITIES in their workspaces, then call CALLBACK."
+  (let* ((groups (slack-activity-feed-all--by-team activities))
+         (pending (length groups)))
+    (if (null groups)
+        (funcall callback)
+      (pcase-dolist (`(,team . ,group) groups)
+        (condition-case err
+            (slack-activity-feed--prefetch-rooms
+             group team
+             (lambda ()
+               (when (= 0 (cl-decf pending))
+                 (funcall callback))))
+          (error
+           (message "slack-activity-feed: room prefetch error: %S" err)
+           (when (= 0 (cl-decf pending))
+             (funcall callback))))))))
+
+(defun slack-activity-feed-all--hydrate (buffer generation activities)
+  "Fetch the messages of ACTIVITIES into BUFFER while on GENERATION."
+  (pcase-dolist (`(,team . ,group)
+                 (slack-activity-feed-all--by-team activities))
+    (condition-case err
+        (slack-activity-feed--prefetch-messages
+         group team #'ignore
+         (lambda (_room messages)
+           (when (slack-activity-feed-all--current-p buffer generation)
+             (slack-activity-feed--replace-buffer-messages buffer messages)))
+         (lambda (activity)
+           (slack-activity-feed--mark-message-unavailable activity)
+           (when (slack-activity-feed-all--current-p buffer generation)
+             (slack-activity-feed--replace-buffer-unavailable
+              buffer activity))))
+      (error
+       (message "slack-activity-feed: message hydration error: %S" err)))))
+
+(defun slack-activity-feed-all--render (buffer)
+  "Replace BUFFER's contents with its visible merged entries."
+  (let ((activities (slack-activity-feed-all--visible-activities
+                     (oref buffer sources))))
+    (oset buffer activity-feed
+          (make-instance 'slack-activity-feed :activities activities))
+    (slack-activity-feed--replace-live-contents buffer activities)
+    (slack-activity-feed-all--set-status
+     buffer (slack-activity-feed-all--status-text buffer))
+    activities))
+
+(defun slack-activity-feed-all--load (buffer)
+  "Load the first Activity page of every connected workspace into BUFFER."
+  (let ((teams (slack-activity-feed-all--teams)))
+    (unless teams
+      (user-error "No connected Slack workspace"))
+    (let* ((generation (1+ (oref buffer generation)))
+           (mode slack-activity-feed-mode-show-only-unread)
+           (pending (length teams))
+           (pages nil))
+      (oset buffer generation generation)
+      (oset buffer mode mode)
+      (oset buffer sources nil)
+      (slack-activity-feed-all--set-status buffer "Loading Slack data…")
+      (cl-labels
+          ((finish ()
+             (oset buffer sources
+                   (cl-loop for team in teams
+                            for page = (alist-get (oref team id) pages
+                                                  nil nil #'equal)
+                            when page collect (cons (oref team id) page)))
+             (oset buffer failed
+                   (cl-loop for team in teams
+                            unless (assoc (oref team id) pages)
+                            collect (slack-team-name team)))
+             (slack-activity-feed-all--prefetch-rooms
+              (slack-activity-feed-all--visible-activities
+               (oref buffer sources))
+              (lambda ()
+                (when (slack-activity-feed-all--current-p buffer generation)
+                  (slack-activity-feed-all--hydrate
+                   buffer generation
+                   (slack-activity-feed-all--render buffer)))))))
+        (dolist (team teams)
+          (let ((team-id (oref team id)))
+            (slack-activity-feed-all--fetch-page
+             team mode nil
+             (lambda (page)
+               (when (= generation (oref buffer generation))
+                 (when page
+                   (push (cons team-id page) pages))
+                 (when (= 0 (cl-decf pending))
+                   (finish)))))))))))
+
+(cl-defmethod slack-buffer-has-next-page-p ((this slack-activity-feed-all-buffer))
+  "Return non-nil when any workspace in THIS has more pages."
+  (cl-some (lambda (entry) (slack-activity-feed-all--more-p (cdr entry)))
+           (oref this sources)))
+
+(defun slack-activity-feed-all--add-page (buffer team-id page)
+  "Append PAGE to the loaded pages of TEAM-ID in BUFFER."
+  (let* ((entry (assoc team-id (oref buffer sources)))
+         (source (cdr entry)))
+    (setcdr entry
+            (list :activities (append (plist-get source :activities)
+                                      (plist-get page :activities))
+                  :cursor (plist-get page :cursor)
+                  :reached (or (plist-get page :reached)
+                               (plist-get source :reached))))))
+
+(defun slack-activity-feed-all--reveal
+    (buffer generation old-activities after)
+  "Show BUFFER's newly visible entries below OLD-ACTIVITIES.
+Entries are appended when the visible list still starts with
+OLD-ACTIVITIES; otherwise the whole buffer is redrawn.  GENERATION
+guards the asynchronous room and message fetches.  Call AFTER once
+the entries are shown or the reveal is abandoned."
+  (let* ((activities (slack-activity-feed-all--visible-activities
+                      (oref buffer sources)))
+         (new (nthcdr (length old-activities) activities)))
+    (slack-activity-feed-all--prefetch-rooms
+     new
+     (lambda ()
+       (unwind-protect
+           (slack-activity-feed-all--show-revealed
+            buffer generation old-activities activities new)
+         (funcall after))))))
+
+(defun slack-activity-feed-all--show-revealed
+    (buffer generation old-activities activities new)
+  "Show ACTIVITIES in BUFFER, which already shows OLD-ACTIVITIES.
+NEW is the tail of ACTIVITIES after OLD-ACTIVITIES.  Do nothing
+unless BUFFER is still on load GENERATION."
+  (when (slack-activity-feed-all--current-p buffer generation)
+         (with-current-buffer (oref buffer buf)
+           (if (and (<= (length old-activities) (length activities))
+                    (cl-every #'eq old-activities activities))
+               (progn
+                 (oset buffer activity-feed
+                       (make-instance 'slack-activity-feed
+                                      :activities activities
+                                      :last (length old-activities)))
+                 (slack-buffer-insert--history buffer))
+             (setq new (slack-activity-feed-all--render buffer))))
+         (slack-activity-feed-all--hydrate buffer generation new)))
+
+(cl-defmethod slack-buffer-load-more ((this slack-activity-feed-all-buffer))
+  "Load older Activity until THIS shows more entries or nothing is left.
+Each step fetches the next page of the workspace that limits how far
+back the merged list is complete."
+  (when (and (buffer-live-p (oref this buf))
+             (slack-buffer-has-next-page-p this)
+             (not (buffer-local-value 'slack-buffer--loading-more-p
+                                      (oref this buf))))
+    (let ((generation (oref this generation))
+          (mode (oref this mode))
+          (old-activities (oref (oref this activity-feed) activities)))
+      (with-current-buffer (oref this buf)
+        (setq slack-buffer--loading-more-p t))
+      (cl-labels
+          ((done ()
+             (when (buffer-live-p (oref this buf))
+               (with-current-buffer (oref this buf)
+                 (setq slack-buffer--loading-more-p nil))))
+           (step ()
+             (if-let* ((entry (slack-activity-feed-all--limiting-source
+                               (oref this sources)))
+                       (team (slack-team-find (car entry))))
+                 (slack-activity-feed-all--fetch-page
+                  team mode (plist-get (cdr entry) :cursor)
+                  (lambda (page)
+                    (cond
+                     ((not (slack-activity-feed-all--current-p
+                            this generation))
+                      (done))
+                     ((null page)
+                      (message "Could not load more Activity from %s"
+                               (slack-team-name team))
+                      (done))
+                     (t
+                      (slack-activity-feed-all--add-page
+                       this (car entry) page)
+                      (if (and (slack-buffer-has-next-page-p this)
+                               (<= (length (slack-activity-feed-all--visible-activities
+                                            (oref this sources)))
+                                   (length old-activities)))
+                          (step)
+                        (slack-activity-feed-all--reveal
+                         this generation old-activities #'done))))))
+               (done))))
+        (condition-case err
+            (step)
+          (error
+           (done)
+           (signal (car err) (cdr err))))))))
+
+(defun slack-activity-feed-all--buffer ()
+  "Return the all-workspaces Activity Feed buffer object, creating it."
+  (if (and slack-activity-feed--all-buffer
+           (buffer-live-p (oref slack-activity-feed--all-buffer buf)))
+      slack-activity-feed--all-buffer
+    (make-instance 'slack-activity-feed-all-buffer
+                   :team-id nil
+                   :room-id "__activity-feed-all__"
+                   :activity-feed (make-instance 'slack-activity-feed))))
+
+(defun slack-activity-feed-show-all ()
+  "Show the Activity Feed of every connected workspace, newest first.
+Entries from all workspaces are interleaved by time and labeled with
+their workspace name."
+  (interactive)
+  (unless (slack-activity-feed-all--teams)
+    (user-error "No connected Slack workspace"))
+  (let ((buffer (slack-activity-feed-all--buffer)))
+    (slack-buffer-display buffer)
+    (slack-activity-feed-all--load buffer)))
 
 (provide 'slack-activity-feed-buffer)
 ;;; slack-activity-feed-buffer.el ends here
