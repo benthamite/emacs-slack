@@ -12273,6 +12273,30 @@ Bind `alpha', `beta' and `feed' (the all-workspaces buffer object)."
         (should (slack-star-item-todo-p
                  (slack-star-find-item team ts "message" channel-id)))))))
 
+(ert-deftest slack-test-toggle-save-asks-before-deleting-todo ()
+  "Toggling save on a to-do deletes it only after confirmation."
+  (slack-test-setup
+    (let ((ts "5.000")
+          requests)
+      (slack-team-mark-saved team channel-id ts slack-star-todo-state)
+      (with-temp-buffer
+        (setq-local slack-current-buffer
+                    (slack-test-todo-message-buffer team channel ts))
+        (cl-letf (((symbol-function 'slack-request)
+                   (lambda (request) (push request requests) request))
+                  ((symbol-function 'slack-get-ts) (lambda () ts)))
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) nil)))
+            (slack-message-toggle-save))
+          (should-not requests)
+          (should (slack-star-find-item team ts "message" channel-id))
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t)))
+            (should (equal "To-do deleted" (slack-message-toggle-save))))
+          (should (equal '("saved.delete")
+                         (mapcar (lambda (request)
+                                   (car (slack-test-request-summary request)))
+                                 requests)))
+          (should-not (slack-star-find-item team ts "message" channel-id)))))))
+
 (ert-deftest slack-test-stars-filter-shows-selected-todo-state ()
   "The saved-items filter keeps only items in its `todo_state'."
   (slack-test-setup

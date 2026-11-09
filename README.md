@@ -355,6 +355,9 @@ Some terminology in the `slack-` functions:
     both are saved items, told apart by their `todo_state`
   - the message action menu offers "Add to to-dos" or "Move to saved", and
     "Add to-do with reminder" sets a due time
+  - `slack-message-toggle-save` (<kbd>s</kbd>) removes the whole saved item,
+    so on a to-do it asks before deleting the to-do; the action menu labels
+    that removal "Remove from to-dos"
 - `slack-room-pins-list`
   - press <kbd>RET</kbd> on a pinned message's thread-status link ("N replies,
     Last reply ...") to open the associated thread

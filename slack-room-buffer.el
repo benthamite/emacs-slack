@@ -360,7 +360,8 @@ TS is the ts argument."
            (display-star-p () (slack-if-let* ((message (get-message)))
                                   (not (slack-message-starred-p message))))
            (display-unstar-p () (slack-if-let* ((message (get-message)))
-                                    (slack-message-starred-p message)))
+                                    (and (slack-message-starred-p message)
+                                         (not (todo-p)))))
            (todo-p () (slack-if-let* ((item (slack-star-find-item
                                              team ts "message" (oref room id))))
                           (slack-star-item-todo-p item)))
@@ -387,6 +388,9 @@ TS is the ts argument."
                             :display-p ,#'display-add-todo-p)
                            (:name "Move to saved"
                             :handler ,#'handle-toggle-todo
+                            :display-p ,#'todo-p)
+                           (:name "Remove from to-dos"
+                            :handler ,#'handle-unstar-message
                             :display-p ,#'todo-p)
                            (:name "Add reaction to message"
                             :handler ,#'handle-add-reaction)

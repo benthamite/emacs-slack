@@ -1086,7 +1086,9 @@ Call SUCCESS-CALLBACK after supplemental identity hydration."
 (defun slack-message-toggle-save ()
   "Toggle save-for-later on the message at point.
 Save the message when it is not currently saved; otherwise remove it
-from the saved items list."
+from the saved items list.  Slack keeps to-dos in that list too, so
+removing a to-do deletes it; ask first, since
+`slack-message-toggle-todo' moves a to-do to saved items instead."
   (interactive)
   (slack-if-let* ((ts (slack-get-ts))
                   (buffer slack-current-buffer)
@@ -1094,12 +1096,18 @@ from the saved items list."
       (let* ((file-id (get-text-property (point) 'file-id))
              (room (and (not file-id) (slack-buffer-room buffer)))
              (item-type (cond (file-id "file") (room "message")))
-             (item-id (or file-id (and room (oref room id)))))
-        (if (slack-ts-saved-p team ts item-type item-id)
-            (progn (slack-buffer-remove-star buffer ts)
-                   (message "Message removed from saved"))
-          (slack-buffer-add-star buffer ts)
-          (message "Message saved for later")))))
+             (item-id (or file-id (and room (oref room id))))
+             (item (slack-star-find-item team ts item-type item-id))
+             (todo-p (and item (slack-star-item-todo-p item))))
+        (cond ((not (slack-ts-saved-p team ts item-type item-id))
+               (slack-buffer-add-star buffer ts)
+               (message "Message saved for later"))
+              ((or (not todo-p)
+                   (y-or-n-p "This message is a to-do; delete the to-do? "))
+               (slack-buffer-remove-star buffer ts)
+               (message (if todo-p
+                            "To-do deleted"
+                          "Message removed from saved")))))))
 
 (defun slack-message-toggle-todo ()
   "Toggle whether the message at point is a to-do.
