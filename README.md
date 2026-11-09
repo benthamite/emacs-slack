@@ -343,6 +343,10 @@ Some terminology in the `slack-` functions:
     refresh completes while opening that item
   - press <kbd>RET</kbd> on a saved item's thread-status link ("N replies, Last
     reply ...") to open the associated thread
+  - to-dos are labelled `[to-do]`; press <kbd>f</kbd> to cycle between all
+    items, to-dos only and saved items only
+- `slack-todos` (<kbd>n t</kbd> in `slack-menu`)
+  - opens the saved items buffer filtered to to-dos
 - `slack-message-toggle-todo` (<kbd>T</kbd> on a message, <kbd>m t</kbd> in
   `slack-menu`)
   - adds the message at point to Slack's To-dos, saving it first if needed; on

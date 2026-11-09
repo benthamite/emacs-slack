@@ -44,8 +44,15 @@ Buffer-wide bindings:
 \\{slack-stars-buffer-mode-map}"
   (add-hook 'post-command-hook #'slack-buffer--maybe-load-more-at-end nil t))
 
+(defface slack-stars-todo-label-face
+  '((t (:inherit font-lock-keyword-face)))
+  "Face for the label that marks a to-do in the saved items buffer."
+  :group 'slack)
+
 (defclass slack-stars-buffer (slack-room-buffer)
-  ())
+  ((todo-filter :initform nil
+                :type (or null string)
+                :documentation "The `todo_state' shown, or nil for all.")))
 
 (defconst slack-stars-buffer--page-key 'saved-items
   "Durable page-state key for the saved-items index.")
@@ -238,13 +245,25 @@ MESSAGE is the message argument."
                                (slack-ts message)))))
     (lui-insert-with-text-properties
      (slack-buffer--apply-message-keymap
-      (slack-message-to-string message (slack-buffer-team this)))
+      (slack-stars--message-string this message))
      'ts (slack-ts message)
      'team-id (oref (slack-buffer-team this) id)
      'room-id (oref message channel)
      'thread-ts (oref message thread-ts)
      'not-tracked-p not-tracked-p)
     (lui-insert "" t)))
+
+(defun slack-stars--message-string (buffer message)
+  "Return MESSAGE rendered for saved-items BUFFER.
+A to-do is prefixed with a label, so it stands out from saved items."
+  (let* ((team (slack-buffer-team buffer))
+         (item (slack-star-find-item team (slack-ts message) "message"
+                                     (oref message channel)))
+         (text (slack-message-to-string message team)))
+    (if (and item (slack-star-item-todo-p item))
+        (concat (propertize "[to-do] " 'face 'slack-stars-todo-label-face)
+                text)
+      text)))
 
 (cl-defmethod slack-buffer-has-next-page-p ((this slack-stars-buffer))
   "Return non-nil when THIS buffer has more history to load."
@@ -266,7 +285,7 @@ they get their own insert path instead of being silently dropped.
 When MISSING-LABEL is non-nil, insert a placeholder for an
 uncached message instead of dropping its saved-index row."
   (let ((team (slack-buffer-team this)))
-    (cl-loop for i in star-items
+    (cl-loop for i in (slack-stars--filter-items this star-items)
              for file = (oref i file)
              for room = (and (not file)
                              (slack-room-find (oref i item-id) team))
@@ -276,6 +295,14 @@ uncached message instead of dropping its saved-index row."
                       (missing-label
                        (slack-stars--insert-missing-item
                         this i missing-label))))))
+
+(defun slack-stars--filter-items (buffer items)
+  "Return the saved ITEMS that BUFFER's to-do filter shows."
+  (if-let* ((filter (oref buffer todo-filter)))
+      (cl-remove-if-not (lambda (item)
+                          (string= (oref item todo-state) filter))
+                        items)
+    items))
 
 (defun slack-stars--insert-missing-item (buffer item label)
   "Insert saved ITEM's missing-message LABEL into BUFFER."
@@ -602,14 +629,26 @@ lines inserted by `slack-buffer-insert'."
           (save-excursion
             (goto-char pos)
             (lui-replace-message
-             (slack-message-to-string item team)))))))
+             (slack-stars--message-string this item)))))))
 
 ;;;###autoload
 (defun slack-saved-items ()
-  "Show the saved items buffer."
+  "Show the saved items buffer, with saved items and to-dos."
   (interactive)
+  (slack-stars-buffer--show nil))
+
+;;;###autoload
+(defun slack-todos ()
+  "Show the saved items buffer filtered to to-dos."
+  (interactive)
+  (slack-stars-buffer--show slack-star-todo-state))
+
+(defun slack-stars-buffer--show (todo-filter)
+  "Show the selected team's saved items buffer with TODO-FILTER.
+TODO-FILTER is the `todo_state' to show, or nil to show every item."
   (let* ((team (slack-team-select))
          (_ (slack-team-ensure-conversations-loaded team)))
+    (oset (slack-create-stars-buffer team) todo-filter todo-filter)
     (slack-stars-buffer--present team t)))
 
 ;;;###autoload
@@ -663,6 +702,29 @@ since each saved item may belong to a different room."
     (user-error "Current buffer is not a Slack saved-items buffer")))
 
 (defalias 'slack-stars-refresh-buffer 'slack-saved-items-refresh-buffer)
+
+(defun slack-saved-items-cycle-filter ()
+  "Cycle the saved items buffer between all items, to-dos and saved items."
+  (interactive)
+  (unless (cl-typep slack-current-buffer 'slack-stars-buffer)
+    (user-error "Current buffer is not a Slack saved-items buffer"))
+  (let* ((buffer slack-current-buffer)
+         (filter (pcase (oref buffer todo-filter)
+                   ('nil slack-star-todo-state)
+                   ((pred (equal slack-star-todo-state)) slack-star-saved-state)
+                   (_ nil))))
+    (oset buffer todo-filter filter)
+    (slack-star-render-saved-buffer (slack-buffer-team buffer))
+    (message "Showing %s" (slack-stars--filter-description filter))))
+
+(defun slack-stars--filter-description (filter)
+  "Describe the items that to-do FILTER shows."
+  (pcase filter
+    ('nil "saved items and to-dos")
+    ((pred (equal slack-star-todo-state)) "to-dos only")
+    (_ "saved items only")))
+
+(define-key slack-stars-buffer-mode-map (kbd "f") 'slack-saved-items-cycle-filter)
 (define-key slack-stars-buffer-mode-map (kbd "G") 'slack-saved-items-refresh-buffer)
 
 (provide 'slack-stars-buffer)

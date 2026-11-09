@@ -12273,6 +12273,28 @@ Bind `alpha', `beta' and `feed' (the all-workspaces buffer object)."
         (should (slack-star-item-todo-p
                  (slack-star-find-item team ts "message" channel-id)))))))
 
+(ert-deftest slack-test-stars-filter-shows-selected-todo-state ()
+  "The saved-items filter keeps only items in its `todo_state'."
+  (slack-test-setup
+    (let ((buffer (make-instance 'slack-stars-buffer
+                                 :team-id (oref team id)
+                                 :room-id "__saved-items__"))
+          (items (list (slack-create-star-item
+                        (list :item_id "C1" :item_type "message" :ts "1.000"
+                              :todo_state "to_do"))
+                       (slack-create-star-item
+                        (list :item_id "C1" :item_type "message"
+                              :ts "2.000")))))
+      (should (equal items (slack-stars--filter-items buffer items)))
+      (oset buffer todo-filter slack-star-todo-state)
+      (should (equal '("1.000")
+                     (mapcar #'slack-ts
+                             (slack-stars--filter-items buffer items))))
+      (oset buffer todo-filter slack-star-saved-state)
+      (should (equal '("2.000")
+                     (mapcar #'slack-ts
+                             (slack-stars--filter-items buffer items)))))))
+
 (if noninteractive
     (ert-run-tests-batch-and-exit)
   (ert t))

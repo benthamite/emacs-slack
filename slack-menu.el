@@ -55,6 +55,7 @@
     ("n a" "activity feed" slack-activity-feed-show)
     ("n A" "activity feed (all workspaces)" slack-activity-feed-show-all)
     ("n s" "saved items" slack-saved-items)
+    ("n t" "to-dos" slack-todos)
     ("n m" "scheduled messages" slack-scheduled-messages-show)
     ""
     "File"
