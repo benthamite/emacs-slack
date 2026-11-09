@@ -30,8 +30,7 @@
 (declare-function slack-team-mark-saved-item "slack-star" (team item))
 (declare-function slack-team-mark-unsaved
                   "slack-star" (team ts &optional item-type item-id))
-(declare-function slack-stars-buffer-render-page-state
-                  "slack-stars-buffer" (buffer state))
+(declare-function slack-star-render-saved-buffer "slack-star" (team))
 
 (defclass slack-star-event (slack-event slack-message-event-processable) ())
 
@@ -82,18 +81,10 @@ Optional FILE is forwarded to `slack-event-create-star-item'."
   "Persist the starred ITEM from the star added event event into TEAM."
   (slack-team-mark-saved-item team item))
 
-(defun slack-star-event--render-saved-state (team)
-  "Render TEAM's saved buffer when its durable state owns the live cache."
-  (when-let* ((buffer (slack-buffer-find 'slack-stars-buffer team))
-              (state (slack-team-page-state team 'saved-items))
-              ((slack-page-state-loaded-p state))
-              ((eq (slack-page-state-value state) (oref team star))))
-    (slack-stars-buffer-render-page-state buffer state)))
-
 (cl-defmethod slack-event-update-star-buffer
   ((_this slack-star-added-event) _item team)
   "Refresh the stars buffer after the star added event event on TEAM."
-  (slack-star-event--render-saved-state team))
+  (slack-star-render-saved-buffer team))
 
 (defclass slack-star-removed-event (slack-star-event) ())
 
@@ -109,7 +100,7 @@ Optional FILE is forwarded to `slack-event-create-star-item'."
 (cl-defmethod slack-event-update-star-buffer
   ((_this slack-star-removed-event) _item team)
   "Refresh the stars buffer after the star removed event event on TEAM."
-  (slack-star-event--render-saved-state team))
+  (slack-star-render-saved-buffer team))
 
 (defclass slack-message-star-event (slack-star-event) ())
 (defclass slack-message-star-added-event (slack-message-star-event slack-star-added-event) ())

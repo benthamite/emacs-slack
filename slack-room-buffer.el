@@ -247,6 +247,41 @@ TS is the ts argument."
                                       (slack-message-star-removed
                                        message))))))))
 
+(cl-defmethod slack-buffer-toggle-todo ((this slack-room-buffer) ts)
+  "Toggle whether the message at TS in THIS buffer is a to-do.
+A message that is not a to-do becomes one, and is saved if it was not; a
+to-do moves to saved items.  Return a description of the change."
+  (let* ((team (slack-buffer-team this))
+         (room (or (slack-buffer-room this)
+                   (user-error "No message at point")))
+         (item (slack-star-find-item team ts "message" (oref room id))))
+    (if (and item (slack-star-item-todo-p item))
+        (progn
+          (slack-star-set-todo-state team item slack-star-saved-state)
+          "Moved to saved items")
+      (slack-room-buffer--add-todo team room ts)
+      "Added to to-dos")))
+
+(defun slack-room-buffer--add-todo (team room ts)
+  "Make the message at TS in ROOM a to-do for TEAM."
+  (let ((message (or (slack-room-find-message room ts)
+                     (user-error "Message is not loaded")))
+        (room-id (oref room id)))
+    (slack-star-add-todo
+     team
+     (list (cons "item_type" "message")
+           (cons "item_id" room-id)
+           (cons "ts" ts))
+     (lambda ()
+       (slack-message-star-added message)
+       (slack-team-mark-saved team room-id ts slack-star-todo-state)
+       (slack-star-render-saved-buffer team)
+       (lambda ()
+         (if (slack-ts-saved-p team ts "message" room-id)
+             (slack-message-star-added message)
+           (slack-message-star-removed message))
+         (slack-star-render-saved-buffer team))))))
+
 (cl-defmethod slack-buffer-add-reaction-to-message ((this slack-room-buffer) reaction ts)
   "Add a REACTION to the message selected in THIS buffer."
   (slack-message-reaction-add reaction
@@ -299,6 +334,8 @@ TS is the ts argument."
            (handle-delete-message () (slack-buffer-delete-message this ts))
            (handle-star-message () (slack-buffer-add-star this ts))
            (handle-unstar-message () (slack-buffer-remove-star this ts))
+           (handle-toggle-todo () (message "%s" (slack-buffer-toggle-todo
+                                                  this ts)))
            (handle-add-reaction () (let ((reaction
                                           (slack-message-reaction-input team)))
                                      (slack-buffer-add-reaction-to-message
@@ -324,6 +361,10 @@ TS is the ts argument."
                                   (not (slack-message-starred-p message))))
            (display-unstar-p () (slack-if-let* ((message (get-message)))
                                     (slack-message-starred-p message)))
+           (todo-p () (slack-if-let* ((item (slack-star-find-item
+                                             team ts "message" (oref room id))))
+                          (slack-star-item-todo-p item)))
+           (display-add-todo-p () (not (todo-p)))
            (message-buffer-p () (eq (eieio-object-class this)
                                     'slack-message-buffer)))
         (let ((builtins `(:app_name
@@ -341,6 +382,12 @@ TS is the ts argument."
                            (:name "Remove from saved"
                             :handler ,#'handle-unstar-message
                             :display-p ,#'display-unstar-p)
+                           (:name "Add to to-dos"
+                            :handler ,#'handle-toggle-todo
+                            :display-p ,#'display-add-todo-p)
+                           (:name "Move to saved"
+                            :handler ,#'handle-toggle-todo
+                            :display-p ,#'todo-p)
                            (:name "Add reaction to message"
                             :handler ,#'handle-add-reaction)
                            (:name "Remove reaction from message"
@@ -354,7 +401,7 @@ TS is the ts argument."
                            (:name "Mark unread"
                             :display-p ,#'message-buffer-p
                             :handler ,#'handle-mark-unread)
-                           (:name "Remind me about this"
+                           (:name "Add to-do with reminder"
                             :handler ,#'handle-remind)
                            (:name ,(format "Pin to %s%s"
                                            (if (slack-im-p room) "@" "#")

@@ -20,7 +20,8 @@
 
 ;;; Commentary:
 
-;; Save-for-later with due dates using the saved.add API.
+;; To-dos with reminders: Slack lists a saved item with a due date under
+;; To-dos, so these are created with the saved.add API.
 ;; The old reminders API was deprecated by Slack in July 2023:
 ;; https://api.slack.com/changelog/2023-07-its-later-already-for-stars-and-reminders
 
@@ -37,8 +38,9 @@
 (defvar slack-completing-read-function)
 
 (cl-defun slack-reminder-add-from-message (_room message team)
-  "Save MESSAGE for later with a due date, using the saved.add API.
-Prompts for a reminder time and saves via TEAM."
+  "Add MESSAGE to TEAM's to-dos with a reminder, using the saved.add API.
+Prompts for the reminder time.  Slack lists a saved item with a due date
+under To-dos."
   (let* ((time (funcall slack-completing-read-function
                         "When: "
                         '("In 20 minutes"
@@ -65,7 +67,7 @@ Prompts for a reminder time and saves via TEAM."
                               (slack-message-star-added message)
                               (slack-team-mark-saved
                                team (oref message channel)
-                               (slack-ts message))
+                               (slack-ts message) slack-star-todo-state)
                               (lambda ()
                                 (if (slack-ts-saved-p
                                      team (slack-ts message) "message"

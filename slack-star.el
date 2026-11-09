@@ -35,6 +35,9 @@
 ;; Stars were renamed to "saved items" in July 2023.
 ;; https://api.slack.com/changelog/2023-07-its-later-already-for-stars-and-reminders
 ;; Internal names retain "star" for compatibility; the API uses saved.list.
+(declare-function slack-stars-buffer-render-page-state
+                  "slack-stars-buffer" (buffer state))
+
 (defconst slack-stars-list-url "https://slack.com/api/saved.list")
 
 (defclass slack-star ()
@@ -77,6 +80,12 @@ bound."
   (make-hash-table :test #'eq :weakness 'key)
   "Weak mapping from Slack teams to their saved-item mutation journals.")
 
+(defconst slack-star-todo-state "to_do"
+  "The `todo_state' of a saved item listed under To-dos.")
+
+(defconst slack-star-saved-state "saved"
+  "The `todo_state' of a saved item listed under Saved.")
+
 (defclass slack-star-item ()
   ((item-id :initarg :item-id :type string)
    (item-type :initarg :item-type :type string)
@@ -89,6 +98,7 @@ bound."
    (ts :initarg :ts :type string)
    (thread-ts :initarg :thread-ts :type (or null string) :initform nil)
    (state :initarg :state :type string)
+   (todo-state :initarg :todo-state :type string :initform "saved")
    (file :initarg :file :type (or null slack-file) :initform nil)))
 
 
@@ -149,6 +159,8 @@ page, so only a non-empty cursor means another page exists."
                                 (when-let ((message (plist-get payload :message)))
                                   (plist-get message :thread_ts)))
                  :state (or (plist-get payload :state) "")
+                 :todo-state (or (plist-get payload :todo_state)
+                                 slack-star-saved-state)
                  :file (when-let ((file (plist-get payload :file)))
                          (if (eieio-object-p file)
                              file
@@ -160,6 +172,10 @@ page, so only a non-empty cursor means another page exists."
     (when (and file
                (string= (oref file id) file-id))
       file)))
+
+(defun slack-star-item-todo-p (item)
+  "Return non-nil when saved ITEM is a to-do."
+  (string= (oref item todo-state) slack-star-todo-state))
 
 (defun slack-create-star (payload)
   "Make star items from PAYLOAD."
@@ -524,10 +540,13 @@ The first four argument positions remain compatible with older callers."
        (release-journal)
        (signal (car request-error) (cdr request-error)))))))
 
-(defun slack-star-api-request (url params team &optional optimistic-change)
+(defun slack-star-api-request
+    (url params team &optional optimistic-change on-success)
   "Send a saved-item request to URL with PARAMS for TEAM.
 OPTIMISTIC-CHANGE, when non-nil, runs before the request starts.  Its saved
-cache mutation remains replayable until the write reaches a terminal outcome."
+cache mutation remains replayable until the write reaches a terminal outcome.
+ON-SUCCESS, when non-nil, is called without arguments after Slack accepts the
+request."
   (let ((write
          (when optimistic-change
            (slack-star-pending-write-start team))))
@@ -542,7 +561,9 @@ cache mutation remains replayable until the write reaches a terminal outcome."
            (slack-request-handle-error
             (data url #'api-failed)
             (when write
-              (slack-star-pending-write-succeed team write)))))
+              (slack-star-pending-write-succeed team write))
+            (when on-success
+              (funcall on-success)))))
       (condition-case request-error
           (progn
             (when write
@@ -583,6 +604,14 @@ OPTIMISTIC-CHANGE is forwarded to `slack-star-api-request'."
   (cl-some (lambda (item)
              (slack-star-item-matches-p item ts item-type item-id))
            (slack-star-items star)))
+
+(defun slack-star-find-item (team ts &optional item-type item-id)
+  "Return TEAM's cached saved item at TS, or nil when none is cached.
+Optional ITEM-TYPE and ITEM-ID disambiguate equal timestamps."
+  (when-let* ((star (oref team star)))
+    (cl-find-if (lambda (item)
+                  (slack-star-item-matches-p item ts item-type item-id))
+                (slack-star-items star))))
 
 (defun slack-ts-saved-p (team ts &optional item-type item-id)
   "Return non-nil when a saved item with TS exists in TEAM's saved list.
@@ -648,15 +677,59 @@ journal no longer contains an applicable mutation."
              (eq 'add (plist-get effective :operation))
            (and (slack-ts-saved-p team ts item-type item-id) t)))))))
 
-(defun slack-team-mark-saved (team channel ts)
+(defun slack-team-mark-saved (team channel ts &optional todo-state)
   "Record that the message at TS in CHANNEL is saved for TEAM.
 Initializes TEAM's saved items list when it has not been loaded, so
 subsequent saved-state checks work even for users who have never
-opened the saved items buffer."
+opened the saved items buffer.  TODO-STATE is the item's `todo_state',
+`slack-star-saved-state' when omitted."
   (slack-team-mark-saved-item
    team
    (slack-create-star-item
-    (list :item_id channel :item_type "message" :ts ts))))
+    (list :item_id channel :item_type "message" :ts ts
+          :todo_state todo-state))))
+
+(defun slack-star-add-todo (team params &optional optimistic-change)
+  "Make the saved item identified by PARAMS a to-do for TEAM.
+PARAMS holds the item's `item_type', `item_id' and `ts'.
+OPTIMISTIC-CHANGE is forwarded to `slack-star-api-request'.  Slack's
+`saved.add' leaves an item that is already saved under Saved, so a
+successful add is followed by `saved.update', which moves it to To-dos."
+  (let ((todo-params
+         (cons (cons "todo_state" slack-star-todo-state) params)))
+    (slack-star-api-request
+     slack-message-stars-add-url todo-params team optimistic-change
+     (lambda ()
+       (slack-star-api-request
+        slack-message-stars-update-url todo-params team)))))
+
+(defun slack-star-set-todo-state (team item todo-state)
+  "Move TEAM's saved ITEM to TODO-STATE with `saved.update'.
+TODO-STATE is `slack-star-todo-state' or `slack-star-saved-state'.  The
+cached item changes before the request and reverts if Slack rejects it;
+the saved-items buffer is redrawn after each change."
+  (let ((old-state (oref item todo-state)))
+    (slack-star-api-request
+     slack-message-stars-update-url
+     (list (cons "item_type" (oref item item-type))
+           (cons "item_id" (oref item item-id))
+           (cons "ts" (slack-ts item))
+           (cons "todo_state" todo-state))
+     team
+     (lambda ()
+       (oset item todo-state todo-state)
+       (slack-star-render-saved-buffer team)
+       (lambda ()
+         (oset item todo-state old-state)
+         (slack-star-render-saved-buffer team))))))
+
+(defun slack-star-render-saved-buffer (team)
+  "Render TEAM's saved buffer when its durable state owns the live cache."
+  (when-let* ((buffer (slack-buffer-find 'slack-stars-buffer team))
+              (state (slack-team-page-state team 'saved-items))
+              ((slack-page-state-loaded-p state))
+              ((eq (slack-page-state-value state) (oref team star))))
+    (slack-stars-buffer-render-page-state buffer state)))
 
 (defun slack-team-mark-saved-item (team item)
   "Record that normalized saved ITEM was added to TEAM.

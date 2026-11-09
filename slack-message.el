@@ -45,6 +45,7 @@
 (defconst slack-message-pins-remove-url "https://slack.com/api/pins.remove")
 (defconst slack-message-stars-add-url "https://slack.com/api/saved.add")
 (defconst slack-message-stars-remove-url "https://slack.com/api/saved.delete")
+(defconst slack-message-stars-update-url "https://slack.com/api/saved.update")
 
 (defclass slack-message ()
   ((type :initarg :type :type string)

@@ -12201,6 +12201,78 @@ Bind `alpha', `beta' and `feed' (the all-workspaces buffer object)."
                                           (lambda (a b) (string< (car a) (car b))))))
     (should (eq feed slack-activity-feed--all-buffer))))
 
+;;;; To-dos
+
+(defun slack-test-todo-message-buffer (team channel ts)
+  "Return a message buffer for TEAM's CHANNEL holding a message at TS."
+  (let ((buffer (make-instance 'slack-message-buffer
+                               :room-id (oref channel id)
+                               :team-id (oref team id))))
+    (slack-buffer-cache-team buffer team)
+    (slack-room-set-messages
+     channel
+     (list (make-instance 'slack-message
+                          :type "message"
+                          :channel (oref channel id)
+                          :ts ts))
+     team)
+    buffer))
+
+(defun slack-test-request-summary (request)
+  "Return the API method and `todo_state' parameter of REQUEST."
+  (list (car (last (split-string (oref request url) "/")))
+        (cdr (assoc "todo_state" (oref request params)))))
+
+(ert-deftest slack-test-create-star-item-reads-todo-state ()
+  "Saved items record Slack's `todo_state', defaulting to saved."
+  (should (slack-star-item-todo-p
+           (slack-create-star-item
+            (list :item_id "C1" :item_type "message" :ts "1.000"
+                  :todo_state "to_do"))))
+  (should-not (slack-star-item-todo-p
+               (slack-create-star-item
+                (list :item_id "C1" :item_type "message" :ts "1.000")))))
+
+(ert-deftest slack-test-toggle-todo-adds-then-moves-message-to-todos ()
+  "Adding a to-do saves it as a to-do and then moves an already-saved item."
+  (slack-test-setup
+    (let ((ts "5.000")
+          requests)
+      (cl-letf (((symbol-function 'slack-request)
+                 (lambda (request) (push request requests) request)))
+        (should (equal "Added to to-dos"
+                       (slack-buffer-toggle-todo
+                        (slack-test-todo-message-buffer team channel ts)
+                        ts)))
+        (should (slack-star-item-todo-p
+                 (slack-star-find-item team ts "message" channel-id)))
+        (should (equal '(("saved.add" "to_do"))
+                       (mapcar #'slack-test-request-summary requests)))
+        (funcall (oref (car requests) success) :data (list :ok t))
+        (should (equal '(("saved.update" "to_do") ("saved.add" "to_do"))
+                       (mapcar #'slack-test-request-summary requests)))))))
+
+(ert-deftest slack-test-toggle-todo-moves-todo-to-saved-and-rolls-back ()
+  "Toggling a to-do moves it to saved, and a rejected update restores it."
+  (slack-test-setup
+    (let ((ts "5.000")
+          requests)
+      (slack-team-mark-saved team channel-id ts slack-star-todo-state)
+      (cl-letf (((symbol-function 'slack-request)
+                 (lambda (request) (push request requests) request)))
+        (should (equal "Moved to saved items"
+                       (slack-buffer-toggle-todo
+                        (slack-test-todo-message-buffer team channel ts)
+                        ts)))
+        (should (equal '(("saved.update" "saved"))
+                       (mapcar #'slack-test-request-summary requests)))
+        (should-not (slack-star-item-todo-p
+                     (slack-star-find-item team ts "message" channel-id)))
+        (funcall (oref (car requests) success)
+                 :data (list :ok :json-false :error "saved_not_found"))
+        (should (slack-star-item-todo-p
+                 (slack-star-find-item team ts "message" channel-id)))))))
+
 (if noninteractive
     (ert-run-tests-batch-and-exit)
   (ert t))

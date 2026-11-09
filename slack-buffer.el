@@ -76,6 +76,7 @@
     (define-key map (kbd "k") #'slack-message-copy-link)
     (define-key map (kbd "i") #'slack-message-copy-id)
     (define-key map (kbd "s") #'slack-message-toggle-save)
+    (define-key map (kbd "T") #'slack-message-toggle-todo)
     (define-key map (kbd "b") #'slack-jump-to-browser)
     (define-key map (kbd "U") #'slack-thread-toggle-subscription)
     (define-key map (kbd "!") #'slack-message-add-reaction)

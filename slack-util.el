@@ -91,6 +91,7 @@ BODY is the body argument."
 (cl-defgeneric slack-buffer--subscribe-cursor-event (&rest args))
 (cl-defgeneric slack-buffer-add-reaction-to-message (&rest args))
 (cl-defgeneric slack-buffer-add-star (&rest args))
+(cl-defgeneric slack-buffer-toggle-todo (&rest args))
 (cl-defgeneric slack-buffer-append-file (&rest args))
 (cl-defgeneric slack-buffer-attachments (&rest args))
 (cl-defgeneric slack-buffer-block-action-container (&rest args))

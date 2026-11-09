@@ -343,6 +343,14 @@ Some terminology in the `slack-` functions:
     refresh completes while opening that item
   - press <kbd>RET</kbd> on a saved item's thread-status link ("N replies, Last
     reply ...") to open the associated thread
+- `slack-message-toggle-todo` (<kbd>T</kbd> on a message, <kbd>m t</kbd> in
+  `slack-menu`)
+  - adds the message at point to Slack's To-dos, saving it first if needed; on
+    a to-do, moves it back to Saved
+  - Slack's "Later" became separate Saved and To-dos sections in October 2026;
+    both are saved items, told apart by their `todo_state`
+  - the message action menu offers "Add to to-dos" or "Move to saved", and
+    "Add to-do with reminder" sets a due time
 - `slack-room-pins-list`
   - press <kbd>RET</kbd> on a pinned message's thread-status link ("N replies,
     Last reply ...") to open the associated thread

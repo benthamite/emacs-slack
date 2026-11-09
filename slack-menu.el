@@ -34,6 +34,7 @@
     ("m k" "copy link" slack-message-copy-link)
     ("m i" "copy id" slack-message-copy-id)
     ("m s" "toggle save" slack-message-toggle-save)
+    ("m t" "toggle to-do" slack-message-toggle-todo)
     ("m b" "jump to browser" slack-jump-to-browser)
     ("m r" "redisplay" slack-message-redisplay)
     ("m c" "compose in buffer" slack-message-write-another-buffer)
