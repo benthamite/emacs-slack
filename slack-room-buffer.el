@@ -249,18 +249,38 @@ TS is the ts argument."
 
 (cl-defmethod slack-buffer-toggle-todo ((this slack-room-buffer) ts)
   "Toggle whether the message at TS in THIS buffer is a to-do.
-A message that is not a to-do becomes one, and is saved if it was not; a
-to-do moves to saved items.  Return a description of the change."
+A message that is not a to-do becomes one, whether or not it was saved; a
+to-do is completed, which leaves the message neither a to-do nor saved.
+Return a description of the change."
   (let* ((team (slack-buffer-team this))
          (room (or (slack-buffer-room this)
                    (user-error "No message at point")))
          (item (slack-star-find-item team ts "message" (oref room id))))
     (if (and item (slack-star-item-todo-p item))
         (progn
-          (slack-star-set-todo-state team item slack-star-saved-state)
-          "Moved to saved items")
+          (slack-room-buffer--complete-todo team room ts item)
+          "To-do completed")
       (slack-room-buffer--add-todo team room ts)
       "Added to to-dos")))
+
+(defun slack-room-buffer--complete-todo (team room ts item)
+  "Complete TEAM's to-do ITEM, for the message at TS in ROOM.
+The item leaves the saved cache before the request and returns if Slack
+rejects it."
+  (let ((message (slack-room-find-message room ts))
+        (room-id (oref room id)))
+    (cl-flet ((show-saved-state ()
+                (when message
+                  (if (slack-ts-saved-p team ts "message" room-id)
+                      (slack-message-star-added message)
+                    (slack-message-star-removed message)))
+                (slack-star-render-saved-buffer team)))
+      (slack-star-complete-todo
+       team item
+       (lambda ()
+         (slack-team-mark-unsaved team ts "message" room-id)
+         (show-saved-state)
+         #'show-saved-state)))))
 
 (defun slack-room-buffer--add-todo (team room ts)
   "Make the message at TS in ROOM a to-do for TEAM."
@@ -386,7 +406,7 @@ TS is the ts argument."
                            (:name "Add to to-dos"
                             :handler ,#'handle-toggle-todo
                             :display-p ,#'display-add-todo-p)
-                           (:name "Move to saved"
+                           (:name "Complete to-do"
                             :handler ,#'handle-toggle-todo
                             :display-p ,#'todo-p)
                            (:name "Remove from to-dos"

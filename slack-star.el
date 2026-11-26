@@ -703,25 +703,18 @@ successful add is followed by `saved.update', which moves it to To-dos."
        (slack-star-api-request
         slack-message-stars-update-url todo-params team)))))
 
-(defun slack-star-set-todo-state (team item todo-state)
-  "Move TEAM's saved ITEM to TODO-STATE with `saved.update'.
-TODO-STATE is `slack-star-todo-state' or `slack-star-saved-state'.  The
-cached item changes before the request and reverts if Slack rejects it;
-the saved-items buffer is redrawn after each change."
-  (let ((old-state (oref item todo-state)))
-    (slack-star-api-request
-     slack-message-stars-update-url
-     (list (cons "item_type" (oref item item-type))
-           (cons "item_id" (oref item item-id))
-           (cons "ts" (slack-ts item))
-           (cons "todo_state" todo-state))
-     team
-     (lambda ()
-       (oset item todo-state todo-state)
-       (slack-star-render-saved-buffer team)
-       (lambda ()
-         (oset item todo-state old-state)
-         (slack-star-render-saved-buffer team))))))
+(defun slack-star-complete-todo (team item &optional optimistic-change)
+  "Complete TEAM's to-do ITEM with `saved.update', as Slack's checkbox does.
+A completed to-do leaves Slack's open saved items, so its message is
+neither a to-do nor saved.  OPTIMISTIC-CHANGE is forwarded to
+`slack-star-api-request'."
+  (slack-star-api-request
+   slack-message-stars-update-url
+   (list (cons "item_type" (oref item item-type))
+         (cons "item_id" (oref item item-id))
+         (cons "ts" (slack-ts item))
+         (cons "mark" "completed"))
+   team optimistic-change))
 
 (defun slack-star-render-saved-buffer (team)
   "Render TEAM's saved buffer when its durable state owns the live cache."

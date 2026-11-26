@@ -12252,22 +12252,23 @@ Bind `alpha', `beta' and `feed' (the all-workspaces buffer object)."
         (should (equal '(("saved.update" "to_do") ("saved.add" "to_do"))
                        (mapcar #'slack-test-request-summary requests)))))))
 
-(ert-deftest slack-test-toggle-todo-moves-todo-to-saved-and-rolls-back ()
-  "Toggling a to-do moves it to saved, and a rejected update restores it."
+(ert-deftest slack-test-toggle-todo-completes-todo-and-rolls-back ()
+  "Toggling a to-do completes it, and a rejected update restores it."
   (slack-test-setup
     (let ((ts "5.000")
           requests)
       (slack-team-mark-saved team channel-id ts slack-star-todo-state)
       (cl-letf (((symbol-function 'slack-request)
                  (lambda (request) (push request requests) request)))
-        (should (equal "Moved to saved items"
+        (should (equal "To-do completed"
                        (slack-buffer-toggle-todo
                         (slack-test-todo-message-buffer team channel ts)
                         ts)))
-        (should (equal '(("saved.update" "saved"))
+        (should (equal '(("saved.update" nil))
                        (mapcar #'slack-test-request-summary requests)))
-        (should-not (slack-star-item-todo-p
-                     (slack-star-find-item team ts "message" channel-id)))
+        (should (equal "completed"
+                       (cdr (assoc "mark" (oref (car requests) params)))))
+        (should-not (slack-star-find-item team ts "message" channel-id))
         (funcall (oref (car requests) success)
                  :data (list :ok :json-false :error "saved_not_found"))
         (should (slack-star-item-todo-p

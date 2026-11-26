@@ -1111,8 +1111,9 @@ removing a to-do deletes it; ask first, since
 
 (defun slack-message-toggle-todo ()
   "Toggle whether the message at point is a to-do.
-A message that is not a to-do is added to to-dos, and saved if it was
-not; a to-do moves to saved items."
+A message that is not a to-do is added to to-dos, whether or not it was
+saved; a to-do is completed, which leaves the message neither a to-do
+nor saved."
   (interactive)
   (slack-if-let* ((ts (slack-get-ts))
                   (buffer slack-current-buffer))

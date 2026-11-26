@@ -349,11 +349,12 @@ Some terminology in the `slack-` functions:
   - opens the saved items buffer filtered to to-dos
 - `slack-message-toggle-todo` (<kbd>T</kbd> on a message, <kbd>m t</kbd> in
   `slack-menu`)
-  - adds the message at point to Slack's To-dos, saving it first if needed; on
-    a to-do, moves it back to Saved
+  - adds the message at point to Slack's To-dos, whether or not it was saved;
+    on a to-do, completes it, as Slack's checkbox does, so the message is no
+    longer a to-do or a saved item
   - Slack's "Later" became separate Saved and To-dos sections in October 2026;
     both are saved items, told apart by their `todo_state`
-  - the message action menu offers "Add to to-dos" or "Move to saved", and
+  - the message action menu offers "Add to to-dos" or "Complete to-do", and
     "Add to-do with reminder" sets a due time
   - `slack-message-toggle-save` (<kbd>s</kbd>) removes the whole saved item,
     so on a to-do it asks before deleting the to-do; the action menu labels
