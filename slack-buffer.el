@@ -33,10 +33,14 @@
 (require 'slack-image)
 (require 'slack-message-formatter)
 (require 'slack-page-state)
+(require 'slack-message-fold)
 (require 'dash)
 (declare-function emojify-mode "emojify")
 (declare-function emojify-redisplay-emojis-in-region "emojify")
 (declare-function slack-open-message "slack-message-buffer")
+(declare-function slack-open-url-or-browse-url "slack-room-buffer" (url))
+(declare-function yank-media-handler "yank-media" (types handler))
+(declare-function url-unhex-string "url-util" (str &optional allow-newlines))
 
 (defvar slack-buffer-function)
 (defvar slack-completing-read-function)
@@ -58,7 +62,11 @@
   (let ((map (make-sparse-keymap)))
     ;; (define-key map (kbd "C-s C-r") #'slack-room-update-messages)
     ;; (define-key map (kbd "C-s C-b") #'slack-message-write-another-buffer)
+    (define-key map (kbd "C-c C-f") #'slack-file-attach)
     map))
+;; Ensure the binding survives even if user config (e.g. general.el)
+;; pre-creates slack-mode-map before this file is loaded.
+(define-key slack-mode-map (kbd "C-c C-f") #'slack-file-attach)
 
 (defvar slack-load-more-keymap
   (let ((map (make-sparse-keymap)))
@@ -159,6 +167,13 @@ Return STR."
              (ignore-errors
                (slack-buffer-has-next-page-p slack-current-buffer)))
     (slack-buffer-load-more slack-current-buffer)))
+
+(defun slack--register-yank-media-handlers ()
+  "Register clipboard media handlers for Slack buffers."
+  (when (fboundp 'yank-media-handler)
+    (yank-media-handler "image/.*" #'slack--yank-media-handler)
+    (yank-media-handler 'text/uri-list #'slack--yank-media-uri-handler)))
+
 ;; to have working link buttons
 ;; https://github.com/emacs-slack/emacs-slack/issues/547#issuecomment-1542119271
 (advice-add 'lui-buttonize-urls :before-until
@@ -169,7 +184,8 @@ Return STR."
   (setq-local default-directory slack-default-directory)
   (lui-set-prompt lui-prompt-string)
   (setq lui-input-function 'slack-message--send)
-  (setq-local lui-fill-type nil))
+  (setq-local lui-fill-type nil)
+  (slack--register-yank-media-handlers))
 
 (define-derived-mode slack-info-mode lui-mode "Slack Info"
   ""
@@ -184,6 +200,24 @@ Return STR."
 (defcustom slack-buffer-create-on-notify nil
   "Create a room buffer when notification received if it does not yet exist."
   :type 'boolean
+  :group 'slack)
+
+(defcustom slack-loading-message-string "(loading message...)"
+  "Shown in place of a message while it is being fetched.
+
+Buffers that populate messages asynchronously (the activity feed
+and the saved-for-later buffer) render this until the real content
+arrives."
+  :type 'string
+  :group 'slack)
+
+(defcustom slack-unavailable-message-string "(message unavailable)"
+  "Shown when a message cannot be retrieved.
+
+A saved message can disappear from Slack (deleted, or from a
+channel the team lost access to); this replaces its loading
+placeholder so the buffer does not wait forever."
+  :type 'string
   :group 'slack)
 
 (defmacro slack-buffer-widen (&rest body)
@@ -230,6 +264,14 @@ to modify text properties (faces, buttons, display)."
         (run-hooks 'lui-pre-output-hook)
         (run-hooks 'lui-post-output-hook)))))
 
+(defvar slack-buffer-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-f") #'slack-file-attach)
+    map)
+  "Keymap for `slack-buffer-mode'.")
+;; Ensure the binding survives even if user config pre-creates the keymap.
+(define-key slack-buffer-mode-map (kbd "C-c C-f") #'slack-file-attach)
+
 (define-derived-mode slack-buffer-mode lui-mode "Slack Buffer"
   (setq-local default-directory slack-default-directory)
   (add-hook 'lui-pre-output-hook 'slack-buffer-buttonize-link nil t)
@@ -240,7 +282,8 @@ to modify text properties (faces, buttons, display)."
   (add-hook 'lui-pre-output-hook 'slack-handle-lazy-conversation-name nil t)
   (slack-buffer-enable-emojify)
   (lui-set-prompt " ")
-  (setq-local lui-fill-type nil))
+  (setq-local lui-fill-type nil)
+  (slack--register-yank-media-handlers))
 
 (defclass slack-buffer ()
   ((team-id :initarg :team-id :type (or null string))
@@ -610,7 +653,8 @@ MESSAGE is the message argument.
 NOT-TRACKED-P is the not-tracked-p argument."
   (let ((lui-time-stamp-format "[%Y-%m-%d %H:%M] ")
         (lui-time-stamp-time (slack-message-time-stamp message))
-        (team (slack-buffer-team this)))
+        (team (slack-buffer-team this))
+        (beg (marker-position lui-output-marker)))
     (lui-insert-with-text-properties
      (slack-buffer--apply-message-keymap
       (slack-buffer--render-native-emoji-string
@@ -619,7 +663,10 @@ NOT-TRACKED-P is the not-tracked-p argument."
      'ts (slack-ts message)
      'slack-last-ts lui-time-stamp-last
      'cursor-sensor-functions '(slack-buffer-subscribe-cursor-event))
-    (lui-insert "" t)))
+    (lui-insert "" t)
+    (slack-message-fold--maybe-auto-fold beg (marker-position lui-output-marker))
+    (when (and team (slack-team-animate-image-p team))
+      (slack-buffer-animate-images (slack-buffer-buffer this)))))
 
 (defun slack-load-more-message ()
   "Load more history for the current Slack buffer."
@@ -724,6 +771,15 @@ THIS is the slack-buffer instance."
 (cl-defmethod slack-buffer-send-message ((this slack-buffer) _message)
   "Send a message from THIS buffer."
   (slack-buffer-cant-execute this))
+
+(cl-defgeneric slack-buffer-thread-ts (_this)
+  "Thread timestamp the messages in THIS buffer belong to, or nil.
+Commands run from a buffer pass this on so their responses land in
+the same thread instead of the room.")
+
+(cl-defmethod slack-buffer-thread-ts ((_this slack-buffer))
+  "Only thread buffers carry a thread timestamp."
+  nil)
 (cl-defmethod slack-buffer-room ((this slack-buffer))
   "Return THIS buffer."
   (slack-buffer-cant-execute this))
@@ -826,6 +882,21 @@ bind to ROOM and TEAM respectively."
   (with-current-buffer (slack-buffer-buffer this)
     (slack-buffer-ts-eq (point-min) (point-max) ts)))
 
+(defun slack-buffer-animate-images (buffer)
+  "Start animation for multi-frame images already rendered in BUFFER."
+  (when (and (display-graphic-p) (buffer-live-p buffer))
+    (with-current-buffer buffer
+      (let ((pos (point-min)))
+        (while (< pos (point-max))
+          (let* ((display (get-text-property pos 'slack-image-display))
+                 (image (and display (slack-image--extract-image display))))
+            (when (and image
+                       (image-multi-frame-p image)
+                       (not (timerp (image-animate-timer image))))
+              (image-animate image nil t)))
+          (setq pos (next-single-property-change
+                     pos 'slack-image-display nil (point-max))))))))
+
 (cl-defmethod slack-buffer-replace ((this slack-buffer) message)
   "Replace the rendered MESSAGE identified by the argument in THIS buffer."
   (let ((team (slack-buffer-team this)))
@@ -834,7 +905,9 @@ bind to ROOM and TEAM respectively."
                     (slack-message-to-string message team))
                    (lambda ()
                      (equal (get-text-property (point) 'ts)
-                            (slack-ts message)))))))
+                            (slack-ts message))))
+    (when (and team (slack-team-animate-image-p team))
+      (slack-buffer-animate-images (slack-buffer-buffer this))))))
 
 (cl-defmethod slack-buffer--subscribe-cursor-event ((_this slack-buffer)
                                                     _window
@@ -986,7 +1059,7 @@ Unicode emoji display properties.  On older Emacs, activate
                                 (+ (1- url-begin) (length replace))
                                 'type 'lui-button
                                 'action 'lui-button-activate
-                                'lui-button-function 'browse-url
+                                'lui-button-function 'slack-open-url-or-browse-url
                                 'lui-button-arguments (list url))
               (put-text-property (1- url-begin)
                                  (+ (1- url-begin) (length replace))
@@ -1017,6 +1090,14 @@ Unicode emoji display properties.  On older Emacs, activate
                  (mapcar #'buffer-name
                          (mapcar #'window-buffer (window-list)))
                  :test #'string=)))
+
+(defun slack-buffer-in-input-area-p ()
+  "Return non-nil when point is in the input area, below the prompt.
+Buffers not built on lui, the compose and edit buffers, have no input
+marker and answer nil."
+  (and (markerp lui-input-marker)
+       (marker-position lui-input-marker)
+       (<= (marker-position lui-input-marker) (point))))
 
 (defmacro slack-buffer-goto-char (find-point &rest else)
   "Move point to FIND-POINT, otherwise run ELSE forms.
@@ -1353,6 +1434,189 @@ seed the search; the remaining forms run when no target is found."
                          "Select Channel: "))))
       (slack-conversations-unarchive channel team))))
 
+(defvar slack-max-message-attachment-count)
+
+(defvar-local slack-attached-files nil
+  "List of `slack-message-compose-buffer-file' objects queued in this buffer.
+They are uploaded and attached to the message when you send it, mirroring
+the Slack app's draft-then-send file flow.")
+
+(defun slack-file-attach-path (path &optional filename)
+  "Attach the file at PATH to the current message draft.
+FILENAME defaults to the basename of PATH.  The file is uploaded and
+attached when the draft is sent, not immediately, so you can queue
+several files and keep editing the message before sending."
+  (let ((buf slack-current-buffer))
+    (unless (and buf (memq (eieio-object-class-name buf)
+                           '(slack-message-buffer slack-thread-message-buffer)))
+      (error "Attach files from a message or thread buffer"))
+    (when (>= (length slack-attached-files)
+              slack-max-message-attachment-count)
+      (error "Too many attachments (max %d)"
+             slack-max-message-attachment-count))
+    (let* ((filename (or filename (file-name-nondirectory path)))
+           (file (make-instance 'slack-message-compose-buffer-file
+                                :path path :filename filename)))
+      (setq slack-attached-files (append slack-attached-files (list file)))
+      (slack-attached-files--refresh-overlay)
+      (message "Attached %s (%d file(s) queued; send to upload)"
+               filename (length slack-attached-files)))))
+
+(defun slack-file-attach (&optional file filename)
+  "Attach a file to the current message draft; it uploads when you send.
+Mirrors the Slack app: queue one or more files, keep editing the
+message, then send to upload them as attachments to that message.
+Use `slack-file-attach-list' to review and `slack-file-attach-clear' to
+remove them.
+When called non-interactively, FILE is the path and FILENAME is the
+display name (defaults to the basename of FILE)."
+  (interactive
+   (let* ((path (expand-file-name (car (find-file-read-args "Select File: " t))))
+          (filename (read-from-minibuffer "Filename: "
+                                         (file-name-nondirectory path))))
+     (list path filename)))
+  (slack-file-attach-path file filename))
+
+(defun slack-file-attach-list ()
+  "Show the files queued for attachment in the current buffer."
+  (interactive)
+  (if slack-attached-files
+      (message "Attached files: %s"
+               (mapconcat (lambda (f) (oref f filename))
+                          slack-attached-files ", "))
+    (message "No files attached")))
+
+(defun slack-file-attach-clear ()
+  "Clear the files queued for attachment in the current buffer."
+  (interactive)
+  (setq slack-attached-files nil)
+  (slack-attached-files--refresh-overlay)
+  (message "Cleared attached files"))
+
+(defface slack-attached-files-header-face
+  '((t (:foreground "#2aa198" :weight bold)))
+  "Face for the attached-files overlay header."
+  :group 'slack)
+
+(defface slack-attached-files-file-face
+  '((t (:foreground "#268bd2")))
+  "Face for file names in the attached-files overlay."
+  :group 'slack)
+
+(defface slack-attached-files-remove-face
+  '((t (:foreground "#dc322f" :weight bold)))
+  "Face for the remove button in the attached-files overlay."
+  :group 'slack)
+
+(defvar-local slack-attached-files-overlay nil
+  "Overlay displaying `slack-attached-files' above the lui prompt.
+Its `before-string' shows the queued files with clickable remove buttons.")
+
+(defun slack-attached-files--remove-button (file)
+  "Return a clickable \"remove\" button string for FILE.
+Clicking it removes FILE from `slack-attached-files'."
+  (let ((map (make-sparse-keymap))
+        (action (lambda (&optional _event)
+                  (interactive)
+                  (slack-file-attach-remove-file file))))
+    (define-key map [mouse-1] action)
+    (define-key map (kbd "RET") action)
+    (propertize " x"
+                'face 'slack-attached-files-remove-face
+                'mouse-face 'highlight
+                'keymap map
+                'help-echo "mouse-1: remove this file from the draft")))
+
+(defun slack-attached-files--format ()
+  "Return the before-string describing `slack-attached-files'."
+  (if (null slack-attached-files)
+      ""
+    (concat (propertize (format "Attached (%d): " (length slack-attached-files))
+                        'face 'slack-attached-files-header-face)
+            (mapconcat
+             (lambda (file)
+               (concat (propertize (oref file filename)
+                                   'face 'slack-attached-files-file-face)
+                       (slack-attached-files--remove-button file)))
+             slack-attached-files
+             (propertize "  " 'face 'slack-attached-files-header-face))
+            "\n")))
+
+(defun slack-attached-files--refresh-overlay ()
+  "Refresh the attached-files overlay for the current buffer.
+Creates, updates, or removes the overlay anchored at `lui-input-marker'
+so the queued files (with remove buttons) appear just above the prompt."
+  (let ((ov slack-attached-files-overlay))
+    (if (null slack-attached-files)
+        (progn
+          (when (overlayp ov)
+            (delete-overlay ov))
+          (setq slack-attached-files-overlay nil))
+      (let ((pos (if (and (boundp 'lui-input-marker)
+                          (markerp lui-input-marker))
+                     (or (marker-position lui-input-marker) (point-max))
+                   (point-max))))
+        (if (overlayp ov)
+            (move-overlay ov pos pos)
+          (setq ov (make-overlay pos pos))
+          (overlay-put ov 'insertion-type t)
+          (setq slack-attached-files-overlay ov))
+        (overlay-put ov 'before-string (slack-attached-files--format))))))
+
+(defun slack-file-attach-remove-file (file)
+  "Remove FILE (a `slack-message-compose-buffer-file') from the draft queue."
+  (setq slack-attached-files (delq file slack-attached-files))
+  (slack-attached-files--refresh-overlay)
+  (message "Removed %s (%d file(s) left)"
+           (oref file filename) (length slack-attached-files)))
+
+(defun slack--yank-media-extension (type)
+  "Return a file extension for image MIME TYPE (a symbol or string)."
+  (let* ((s (if (symbolp type) (symbol-name type) (format "%s" type)))
+         (ext (and (string-match "image/\\(?:x-\\)?\\([^+;]+\\)" s)
+                   (match-string 1 s))))
+    (cond
+     ((null ext) "dat")
+     ((string= ext "jpeg") "jpg")
+     (t ext))))
+
+(defun slack--yank-media-handler (type data)
+  "Queue yanked media DATA of TYPE onto the current Slack draft.
+TYPE is a MIME type symbol (e.g. `image/png').  DATA is the raw
+binary content from `gui-get-selection'.  The data is written to a
+temp file and attached via `slack-file-attach-path', so it uploads
+when the draft is sent."
+  (let* ((ext (slack--yank-media-extension type))
+         (suffix (concat "." ext))
+         (tmp (make-temp-file "slack-yank" nil suffix))
+         (filename (concat "pasted-image" suffix))
+         (selection-coding-system 'no-conversion)
+         (coding-system-for-write 'binary))
+    (write-region data nil tmp nil 'quiet)
+    (slack-file-attach-path tmp filename)))
+
+(defun slack--yank-media-uri-handler (type data)
+  "Queue image file(s) from a yanked `text/uri-list' onto the current draft.
+DATA is a string of file:// URIs, one per line.  Each URI pointing to
+an image file (by extension) is attached via `slack-file-attach-path';
+non-image URIs are skipped."
+  (ignore type)
+  (let ((count 0))
+    (dolist (line (split-string data "[\r\n]+" t))
+      (let ((uri (string-trim line)))
+        (when (string-prefix-p "file://" uri)
+          (let* ((path (url-unhex-string (substring uri 7)))
+                 (ext (and path (downcase (or (file-name-extension path) ""))))
+                 (image-exts '("png" "jpg" "jpeg" "gif" "webp" "bmp" "svg" "tiff" "tif")))
+            (if (and path (file-exists-p path) (member ext image-exts))
+                (progn
+                  (slack-file-attach-path path (file-name-nondirectory path))
+                  (setq count (1+ count)))
+              (message "Skipping non-image URI: %s" uri))))))
+    (if (zerop count)
+        (message "No image files found in URI list")
+      (message "Attached %d image file(s) from clipboard" count))))
+
 (defun slack--file-upload-v2 (file filename team channel-id &optional initial-comment thread-ts)
   "Upload FILE as FILENAME using the v2 upload API.
 Uses files.getUploadURLExternal + files.completeUploadExternal.
@@ -1413,45 +1677,16 @@ FILE-ID is the file-id argument."
       :headers (list (cons "Content-Type" "application/json;charset=utf-8"))
       :success #'on-complete))))
 
-(defun slack-file-upload (file _filetype filename)
-  "Upload FILE as FILENAME to the current Slack channel."
-  (interactive
-   (let ((file (expand-file-name (car (find-file-read-args "Select File: " t)))))
-     (list file
-           (slack-file-select-filetype (file-name-extension file))
-           (read-from-minibuffer "Filename: " (file-name-nondirectory file)))))
+(define-obsolete-function-alias 'slack-file-upload 'slack-file-attach
+  "0.0.4" "Use `slack-file-attach' instead; it now queues files to the draft.")
 
-  (slack-if-let*
-      ((buffer slack-current-buffer)
-       (team (slack-buffer-team buffer))
-       (initial-comment (read-from-minibuffer "Message: "))
-       (upload-params (slack-file-upload-params buffer))
-       (channel-id (cdr (assoc "channels" upload-params))))
-      (let ((thread-ts (cdr (assoc "thread_ts" upload-params))))
-        (slack--file-upload-v2 file filename team channel-id
-                               (and (not (string-empty-p initial-comment)) initial-comment)
-                               thread-ts))
-    (error "Call from message buffer or thread buffer")))
-
-(defun slack-file-upload-quick (file channel-id team &optional initial-comment thread-ts)
-  "Uploads FILE with INITIAL-COMMENT on CHANNEL-ID for TEAM for THREAD-TS.
-Default to the current buffer."
-  (interactive
-   (let ((file (expand-file-name (car (find-file-read-args "Select File: " t)))))
-     (list file
-           (if slack-current-buffer
-               (oref (slack-buffer-room slack-current-buffer) id)
-             (error "Call from message buffer or thread buffer"))
-           (slack-buffer-team slack-current-buffer)
-           (read-from-minibuffer "Message: ")
-           (ignore-errors (oref slack-current-buffer thread-ts))
-           )))
-  (slack--file-upload-v2 file (file-name-nondirectory file) team channel-id
-                         (and initial-comment (not (string-empty-p initial-comment)) initial-comment)
-                         thread-ts))
+(define-obsolete-function-alias 'slack-file-upload-quick 'slack-file-attach
+  "0.0.4" "Use `slack-file-attach' instead; it now queues files to the draft.")
 
 (defun slack-clipboard-image-upload ()
-  "Uploads png image from clipboard."
+  "Uploads png image from clipboard.
+Obsolete: use `yank-media' or drag-and-drop instead, which queue the
+image onto the current draft."
   (interactive)
 
   (let* ((file (make-temp-file "clip" nil ".png"))
@@ -1462,11 +1697,17 @@ Default to the current buffer."
                       (error "No image in CLIPBOARD"))
                   nil file nil 'quiet)
 
-    (slack-file-upload file "png" "image.png")))
+    (slack-file-attach-path file "image.png")))
+(make-obsolete 'slack-clipboard-image-upload
+               "use `yank-media' or drag-and-drop instead."
+               "0.0.4")
 
 ;; support drag and drop
 (defun slack--dnd-upload (uri action)
-  "Upload dropped file to current Slack buffer; return `copy' when handled.
+  "Queue a dropped file onto the current Slack draft; return `copy' when handled.
+The file is attached to the current message or thread buffer draft (uploaded
+on send, like the Slack app).  In other buffer types the attach fails with a
+clear message.
 URI is the uri argument.
 ACTION is the action argument."
   (ignore action)
@@ -1475,18 +1716,12 @@ ACTION is the action argument."
       (when (and path (file-exists-p path))
         (condition-case err
             (let* ((ext (or (file-name-extension path) "dat"))
-                   (tmp (make-temp-file "slack-dnd" nil (concat "." ext)))
-                   (room-id (oref (slack-buffer-room slack-current-buffer) id))
-                   (team (slack-buffer-team slack-current-buffer))
-                   (thread-ts (ignore-errors (oref slack-current-buffer thread-ts)))
-                   (comment (when current-prefix-arg
-                              (read-from-minibuffer "Message: "))))
+                   (tmp (make-temp-file "slack-dnd" nil (concat "." ext))))
               (copy-file path tmp t)
-              (slack-file-upload-quick tmp room-id team comment thread-ts)
+              (slack-file-attach-path tmp (file-name-nondirectory path))
               'copy)
           (error
            (message "Slack DnD upload failed: %s" (error-message-string err))
-           ;; Returning nil lets other handlers try, but we consumed it already.
            'copy))))))
 
 (defun slack-dnd-ensure-first ()

@@ -41,7 +41,11 @@
 (require 'slack-message-share-buffer)
 (require 'slack-reminder)
 (require 'slack-bot-message)
+(require 'slack-conversations)
 (require 'slack-star)
+
+(declare-function slack-open-message "slack-message-buffer" (team room ts thread-ts &optional goto-ts browser-fallback))
+(declare-function slack-room-display "slack-message-buffer" (room team &optional success-callback))
 
 (defvar slack-completing-read-function)
 (defvar slack-alert-icon)
@@ -91,6 +95,8 @@
 (cl-defmethod slack-buffer-reaction-help-text ((this slack-room-buffer) reaction)
   "Return the help text displayed next to reactions in THIS buffer.
 REACTION is the reaction argument."
+  ;; the returned text is what the `help-echo' machinery displays, and
+  ;; `slack-reaction-help-text' builds it without firing requests
   (slack-reaction-help-text reaction (slack-buffer-team this)))
 
 (cl-defmethod slack-buffer-delete-message ((this slack-room-buffer) ts)
@@ -506,32 +512,79 @@ obtained."
         (message "Copied message id: %s" ts))
     (user-error "No message at point")))
 
+(defun slack-permalink-team (info)
+  "The team the permalink INFO belongs to.
+The domain in the link is matched first.  An enterprise grid link
+carries the organization domain, =<organization>.enterprise.slack.com=,
+which no workspace domain matches, so the team that knows the room is
+tried next, then the only registered team, and finally the user is
+asked."
+  (let* ((teams (hash-table-values slack-teams-by-token))
+         (room-id (plist-get info :room-id)))
+    (or (slack-team-find-by-domain (plist-get info :team-domain))
+        (--find (slack-room-find room-id it) teams)
+        (if (= 1 (length teams))
+            (car teams)
+          (slack-team-select)))))
+
 (defun slack-open-url (url)
-  "Open a slack URL (permalink) in emacs-slack."
+  "Open a slack URL (permalink) in emacs-slack.
+A message permalink lands on its message; a room-level link, one without
+the /p<timestamp> part, opens the room.  A link whose team or room
+emacs-slack does not know, an archived channel for instance, is opened
+in the browser instead.  URL is the permalink."
   (interactive
    (list (cond ((url-p (car kill-ring)) (car kill-ring))
                ((thing-at-point 'url) (thing-at-point 'url))
                (t (read-string "Enter slack url:")))))
   (if-let* ((info (slack-permalink-to-info url)))
       (let* ((team-domain (plist-get info :team-domain))
-             (team (slack-open-url--team team-domain))
              (room-id (plist-get info :room-id))
-             (room (slack-room-find room-id team))
+             (team (slack-open-url--team team-domain room-id))
+             (room (and team (slack-room-find room-id team)))
              (ts (plist-get info :ts))
              (thread-ts (plist-get info :thread-ts)))
-        (if (and team room ts)
-            (slack-open-message team room ts thread-ts ts)
+        (cond
+         ((and team room ts)
+          (slack-open-message team room ts thread-ts ts))
+         ((and team room)
+          (slack-room-display room team))
+         (t
           (message "slack-open-url: opening unresolved permalink in browser")
-          (browse-url-default-browser url)))
+          (browse-url-default-browser url))))
     (error "Not an url: %s" url)))
 
-(defun slack-open-url--team (team-domain)
-  "Return the registered team matching TEAM-DOMAIN."
-  (or (slack-team-find-by-domain team-domain)
-      (--find (equal team-domain (oref it name))
-              (hash-table-values slack-teams-by-token))))
+(defun slack-open-url--team (team-domain &optional room-id)
+  "Return the registered team matching TEAM-DOMAIN.
+An enterprise grid link carries the organization domain, which no
+workspace domain matches, so the team that knows ROOM-ID is tried last."
+  (let ((teams (hash-table-values slack-teams-by-token)))
+    (or (slack-team-find-by-domain team-domain)
+        (--find (equal team-domain (oref it name)) teams)
+        (and room-id (--find (slack-room-find room-id it) teams)))))
 
 (defalias 'slack-open-link 'slack-open-url  "Open a Slack permalink in emacs-slack.")
+
+(defconst slack-open-url-regexp
+  "^https://\\(.*\\)\\.slack\\.com/\\(?:[^/]+/\\)?archives/[^/?#]+\\(?:/p[0-9]+\\)?"
+  "Regexp matching a Slack permalink, message-level or room-level.
+Subexpression 1 is the team domain.  A URL matching this regexp can be
+handed to `slack-open-url'.")
+
+(defun slack-open-url-or-browse-url (url)
+  "Open URL in emacs-slack when it is a Slack permalink, in a browser otherwise.
+Slack permalinks go to `slack-open-url'; every other URL, and permalinks
+whose team or room is not available in emacs-slack, are opened with
+`browse-url'."
+  (if (and (stringp url)
+           (string-match slack-open-url-regexp url))
+      (condition-case err
+          (slack-open-url url)
+        (error
+         (message "slack: could not open %s in emacs-slack (%s), opening it in the browser"
+                  url (error-message-string err))
+         (browse-url url)))
+    (browse-url url)))
 
 (defun slack-insert-link (title url)
   "Insert link TITLE and URL in markdown fomat."
@@ -634,7 +687,7 @@ Execute this function when cursor is on some message."
                   :params params
                   :success #'on-success))))
           (slack-if-let* ((url (oref action url)))
-              (browse-url url))))))
+              (slack-open-url-or-browse-url url))))))
 
 (defun slack-message-run-action ()
   "Prompt for and run a message action on the non-ephemeral message at point."
@@ -741,6 +794,24 @@ Execute this function when cursor is on some message."
       (slack-message-bot-id this)
     "B01"))
 
+(defconst slack-agent-action-service-id "BSLACKBOT"
+  "Service id Slack's web client dispatches AI agent card actions to.")
+
+(defconst slack-agent-action-block-id-prefix "ai_agent_action:"
+  "Block id prefix of AI agent approval card blocks.")
+
+(defun slack-block-action-service-id (action message)
+  "The service id dispatching ACTION of MESSAGE to its developer.
+The actions of AI agent approval cards (block ids prefixed with
+`slack-agent-action-block-id-prefix') belong to Slack's own agent
+tooling: the web client dispatches them to
+`slack-agent-action-service-id', not to the message sender's bot
+id.  Other actions keep the message-level service id."
+  (if (string-prefix-p slack-agent-action-block-id-prefix
+                       (or (cdr-safe (assoc-string "block_id" action)) ""))
+      slack-agent-action-service-id
+    (slack-message-block-action-service-id message)))
+
 (defun slack-block-find-action-from-payload (action-payload message)
   "Return the block element referenced by ACTION-PAYLOAD inside MESSAGE."
   (slack-if-let* ((block-id (cdr-safe (assoc-string "block_id" action-payload)))
@@ -783,11 +854,40 @@ SELECTED-PAIR, when non-nil, is a cons cell appended to ACTION."
 
 (cl-defmethod slack-buffer-execute-button-block-action ((this slack-room-buffer))
   "Execute a button block element action from THIS buffer."
-  (slack-with-block-action this
-    (when (slack-block-handle-confirm block-element)
-      (slack-if-let* ((url (oref block-element url)))
-          (browse-url url)
-        (slack-block-action--execute-with-selection this message action team)))))
+  (slack-if-let* ((cur-point (point))
+                  (ts (slack-get-ts))
+                  (room (slack-buffer-room this))
+                  (team (slack-buffer-team this))
+                  (action (get-text-property cur-point
+                                             'slack-action-payload)))
+      (let* ((message (slack-room-find-message room ts))
+             (button (and message
+                          (slack-block-find-action-from-payload action message))))
+        (cond
+         (button
+          (when (slack-block-handle-confirm button)
+            (slack-if-let* ((url (oref button url)))
+                (slack-open-url-or-browse-url url)
+              (let ((container (slack-buffer-block-action-container this message))
+                    (service-id (slack-block-action-service-id action message)))
+                (slack-block-action-execute service-id
+                                            (list action)
+                                            container
+                                            team)))))
+         ;; Giphy's ephemeral preview is not added to the room cache, but its
+         ;; action payload still contains everything needed by blocks.actions.
+         ((and (null message)
+               (string-prefix-p "giphy:"
+                                (or (cdr-safe (assoc-string "block_id" action))
+                                    "")))
+          (slack-block-action-execute
+           "B01"
+           (list action)
+           (list (cons "type" "message")
+                 (cons "message_ts" ts)
+                 (cons "channel_id" (oref room id))
+                 (cons "is_ephemeral" t))
+           team))))))
 
 (cl-defmethod slack-buffer-execute-conversation-select-block-action ((this slack-room-buffer))
   "Execute a conversation-select block element action from THIS buffer."
@@ -828,9 +928,20 @@ SELECTED-PAIR, when non-nil, is a cons cell appended to ACTION."
 (cl-defmethod slack-message-find-block ((this slack-message) block-id)
   "Return the block with BLOCK-ID inside message THIS, or nil if absent."
   (with-slots (blocks) this
-    (cl-find-if #'(lambda (e) (and (slot-boundp e 'block-id)
-                                   (string= block-id (oref e block-id))))
-                blocks)))
+    (or (cl-find-if #'(lambda (e) (and (slot-boundp e 'block-id)
+                                       (string= block-id (oref e block-id))))
+                    blocks)
+        ;; blocks nested in a container: the actions block of an AI
+        ;; agent approval card is addressed by its own block id
+        (-when-let (container (cl-find-if
+                               #'(lambda (e)
+                                   (eq (eieio-object-class e)
+                                       'slack-container-layout-block))
+                               blocks))
+          (cl-find-if #'(lambda (child)
+                          (and (slot-boundp child 'block-id)
+                               (string= block-id (oref child block-id))))
+                      (oref container child-blocks))))))
 
 (cl-defmethod slack-buffer-execute-static-select-block-action ((this slack-room-buffer))
   "Execute a static-select block element action from THIS buffer."

@@ -31,9 +31,19 @@
 
 (defconst slack-bot-info-url "https://slack.com/api/bots.info")
 
+(defvar slack-bot-errors-to-skip '("bot_not_found" "bots_not_found") "Bot errors to skip")
+
 (defun slack-find-bot (id team)
   "Return the bot plist with ID registered on TEAM, or nil."
   (gethash id (oref team bots)))
+
+(defun slack-bot-info-request-error (request-name error)
+  "Report ERROR for REQUEST-NAME unless the bot no longer exists.
+
+Missing bot metadata is expected when history contains a deleted bot or a
+bot from a shared workspace that the current token cannot inspect."
+  (unless (member error slack-bot-errors-to-skip)
+    (message "Failed to request %s: %s" request-name error)))
 
 (defun slack-bot-info-request (bot-id team &optional after-success)
   "Fetch info for the bot with BOT-ID on TEAM and cache it.
@@ -41,7 +51,10 @@ AFTER-SUCCESS is called with no arguments when the request succeeds."
   (cl-labels
       ((on-success (&key data &allow-other-keys)
                    (slack-request-handle-error
-                    (data "slack-bot-info-request")
+                    (data "slack-bot-info-request"
+                          (lambda (error)
+                            (slack-bot-info-request-error
+                             "slack-bot-info-request" error)))
                     (let ((bot (plist-get data :bot)))
                       (slack-team-set-bots team (list bot))))
                    (if after-success
@@ -69,7 +82,11 @@ the entire batch if any one ID is invalid (e.g. a deleted bot)."
   (cl-labels
       ((success (&key data &allow-other-keys)
                 (slack-request-handle-error
-                 (data "slack-bots-info-request" #'handle-error)
+                 (data "slack-bots-info-request"
+                       (lambda (error)
+                         (slack-bot-info-request-error
+                          "slack-bots-info-request" error)
+                         (handle-error error)))
                  (let ((bots (plist-get data :bots)))
                    (slack-team-set-bots team bots))
                  (when after-success

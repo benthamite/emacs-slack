@@ -8,8 +8,8 @@
 ;; - Name: Andrea
 ;;   Email: andrea-dev@hotmail.com
 ;; Keywords: tools
-;; Version: 0.0.3
-;; Package-Requires: ((websocket "1.12") (request "0.3.2") (circe "2.11") (alert "1.2") (emojify "1.2.1") (emacs "25.1") (dash "2.19.1") (s "1.13.1"))
+;; Version: 0.0.5
+;; Package-Requires: ((websocket "1.12") (request "0.3.2") (circe "2.11") (alert "1.2") (emojify "1.2.0") (emacs "25.1") (dash "2.19.1") (s "1.13.0"))
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
 ;; the Free Software Foundation, either version 3 of the License, or
@@ -96,6 +96,7 @@ force a reconnect."
 (require 'slack-buffer)
 (require 'slack-room-info-buffer)
 (require 'slack-message-buffer)
+(require 'slack-export)
 (require 'slack-message-edit-buffer)
 (require 'slack-message-share-buffer)
 (require 'slack-thread-message-buffer)
@@ -116,9 +117,11 @@ force a reconnect."
 
 (require 'slack-websocket)
 (require 'slack-request)
+(require 'slack-auth-extract)
 (require 'slack-usergroup)
 (require 'slack-modeline)
 (require 'slack-create-message)
+(require 'slack-vip)
 
 (require 'slack-company)
 (require 'slack-menu)
@@ -200,6 +203,12 @@ When `never', never display typing indicator."
   :group 'slack)
 
 (defcustom slack-refresh-token-instructions "
+Automatic refresh (Slack desktop app or Chrome installed and signed in):
+run `M-x slack-refresh-token' again after dismissing this buffer; it
+extracts the token and cookie from the local client stores and may
+have succeeded this time.
+
+Manual refresh:
 Using Chrome, open and sign into the slack customization page, e.g. https://my.slack.com/customize
 Right click anywhere on the page and choose \"inspect\" from the context menu. This will open the Chrome developer tools.
 Find the console (it's one of the tabs in the developer tools window)
@@ -211,7 +220,9 @@ You can also set the enterprise token by running: window.prompt(\"your enterpris
 Now switch to the Applications tab in the Chrome developer tools (or Storage tab in Firefox developer tools).
 Expand Cookies in the left-hand sidebar.
 Click the cookie entry named d and copy its value. Note, use the default encoded version, so don't click the Show URL decoded checkbox.
-ALSO take the d-s and lc cookie and store as 'xoxd-xxxxxxxx; d-s=xxxxxx; lc=xxxxx'.
+ALSO take the dbd cookie and store as 'xoxd-xxxxxxxx; dbd=xxxxx'. A Chrome session is device-bound and Slack answers 403 to its d cookie alone.
+Note that the dbd cookie is short-lived: Chrome reissues it roughly every 30 minutes while it runs, and the old value stops working, so a manually extracted Chrome session only bridges until the next rotation. A signed-in Slack desktop app has no such requirement, and `M-x slack-refresh-token' extracts that session automatically.
+Should authentication still fail, your organization may also require the d-s and lc cookies: take them the same way from the cookie list and store them as name=value pairs too, e.g. 'xoxd-xxxxxxxx; dbd=xxxxx; d-s=xxxxx; lc=xxxxx'. Everything after the d value is sent as-is in the Cookie header.
 Now you're done and can close the window.
 
 For further explanation, see the documentation for the emojme project: (github.com/jackellenberger/emojme)
@@ -237,6 +248,18 @@ Then use `slack-start' to make the changes effective.
   "A function to edit `slack-refresh-token-instructions' before display.
 You can add it to append custom instructions that depend on context."
   :type 'function
+  :group 'slack)
+
+(defcustom slack-refresh-token-credentials-function nil
+  "Function run with the credentials extracted by `slack-refresh-token'.
+It is called with one argument, the plist returned by
+`slack-auth-extract-credentials' with the keys :source, :token,
+:enterprise-token and :cookie, after the values have been applied
+to the team.  Use it for side effects such as persisting the
+values so the next session picks them up, for example into
+auth-source.  When nil, the extracted credentials are only applied
+to the running team."
+  :type '(choice (const :tag "Do nothing" nil) function)
   :group 'slack)
 
 ;;;###autoload
@@ -368,10 +391,13 @@ if t, animate gif images."
     'kill-buffer))
 
 (defun slack-refresh-token ()
-  "Extract Slack credentials interactively via browser DevTools.
-Opens the Slack customize page, then prompts for the token and
-\(when needed) cookies.  Displays the collected credentials in a
-results buffer so they can be stored externally (e.g. in `pass').
+  "Refresh the credentials of the current team.
+Try to extract the token and cookies from the local Slack desktop
+app or Chrome stores first (see `slack-auth-extract-credentials').
+When that fails, collect them interactively via browser DevTools:
+open the Slack customize page, prompt for the token and \(when
+needed) cookies, and display them in a results buffer so they can
+be stored externally.
 
 For xoxc tokens, cookies must be copied from the browser
 Application/Storage tab because they are HttpOnly."
@@ -379,6 +405,32 @@ Application/Storage tab because they are HttpOnly."
   (when (file-exists-p (request--curl-cookie-jar))
     (delete-file (request--curl-cookie-jar))
     (message "Cleared old cookie jar"))
+  (-if-let (creds (slack-auth-extract-credentials))
+      (slack-refresh-token--apply-extracted creds)
+    (slack-refresh-token--collect-manually)))
+
+(defun slack-refresh-token--apply-extracted (creds)
+  "Apply CREDS, extracted from a local client store, to the current team.
+CREDS is the plist `slack-auth-extract-credentials' returns.  Register
+a new team when there is no current one, then restart the team."
+  (let ((token (plist-get creds :token))
+        (cookie (plist-get creds :cookie))
+        (enterprise-token (plist-get creds :enterprise-token))
+        (team (or slack-current-team
+                  (slack-register-team
+                   :name (read-from-minibuffer "Team Name: ")
+                   :token (plist-get creds :token)
+                   :cookie (plist-get creds :cookie)))))
+    (oset team token token)
+    (oset team cookie cookie)
+    (oset team enterprise-token enterprise-token)
+    (when slack-refresh-token-credentials-function
+      (funcall slack-refresh-token-credentials-function creds))
+    (slack-start team)
+    (message "Refreshed credentials from %s" (plist-get creds :source))))
+
+(defun slack-refresh-token--collect-manually ()
+  "Collect the credentials interactively via browser DevTools."
   (slack-refresh-token--open-browser)
   (let* ((token (slack-refresh-token--read-token))
          (needs-cookie (slack-need-cookie-p token))

@@ -25,6 +25,7 @@
 ;;; Code:
 
 (require 'eieio)
+(require 'cl-lib)
 (require 'slack-util)
 (require 'slack-buffer)
 (require 'slack-room-buffer)
@@ -58,7 +59,10 @@ object that lacks rooms or has an unbound id slot."
 
 (defvar slack-activity-feed-url "https://slack.com/api/activity.feed")
 (defvar slack-activity-feed-mark-read-url "https://slack.com/api/activity.markRead")
-(defvar slack-activity-feed-mode-show-only-unread nil "If non-nil, show only unread activity.")
+(defvar slack-activity-feed-mode-show-only-unread nil
+  "What the activity feed shows.
+Nil shows all activity and t only unread activity.  A name from
+`slack-activity-feed-views' shows that view.")
 (defcustom slack-activity-feed-watch-channels nil
   "List of channels whose recent messages are included in Activity.
 Each entry may be a channel ID such as \"C123\" or a channel name
@@ -94,14 +98,141 @@ without its leading #."
     slack-activity-feed-watch-channel-limit))
 
 (defun slack-activity-feed-toggle-unread ()
-  "Toggle between showing all activity and only unread, then refresh."
+  "Toggle between showing all activity and only unread, then refresh.
+This leaves any view chosen with `slack-activity-feed-switch-view'."
   (interactive)
   (setq slack-activity-feed-mode-show-only-unread
-        (not slack-activity-feed-mode-show-only-unread))
+        (not (slack-activity-feed--mode-unread-only-p)))
   (message (if slack-activity-feed-mode-show-only-unread
                "Showing unread only..."
              "Showing all activity..."))
   (slack-activity-feed-refresh))
+
+(defconst slack-activity-feed-types-all
+  "at_user,at_user_group,at_channel,at_everyone,keyword,list_record_assigned,list_user_mentioned,list_todo_notification,list_approval_request,list_approval_reviewed,unjoined_channel_mention,at_user,unjoined_channel_mention,at_channel,at_everyone,at_user_group,keyword,thread_v2,message_reaction,bot_dm_bundle,dm,prejoin_dm_welcome_party_alert,internal_channel_invite,external_channel_invite,external_dm_invite,quietly_added_to_channel,channel,saved_reminder,list_record_edited"
+  "Activity types requested for the broad views (all/unreads/vip/...).")
+
+(defconst slack-activity-feed-types-threads "thread_v2"
+  "Activity types requested for the threads views.")
+
+(defconst slack-activity-feed-types-mentions
+  "at_user,unjoined_channel_mention,at_channel,at_everyone,at_user_group,keyword"
+  "Activity types requested for the mentions view.")
+
+(defcustom slack-activity-feed-starred-channel-section-ids nil
+  "Channel section id(s) used by the `starred' activity feed view.
+Set this to the id of your \"starred channels\" sidebar section (a
+string) or a list of ids.  You can discover the id by inspecting the
+`activity.feed' request your Slack web client sends for the starred
+view.  When nil, the `starred' view behaves like `all'."
+  :type '(choice (const :tag "None" nil)
+                 (string :tag "Section id")
+                 (repeat :tag "Section ids" string))
+  :group 'slack)
+
+(defcustom slack-activity-feed-views
+  (list
+   (cons 'all          `(:types ,slack-activity-feed-types-all :mode "chrono_v1"))
+   (cons 'unreads      `(:types ,slack-activity-feed-types-all :mode "chrono_v1"
+                                :unread-only t))
+   (cons 'vip          `(:types ,slack-activity-feed-types-all :mode "chrono_v1"
+                                :priority-only t))
+   (cons 'vip-unreads  `(:types ,slack-activity-feed-types-all :mode "chrono_v1"
+                                :unread-only t :priority-only t))
+   (cons 'threads      `(:types ,slack-activity-feed-types-threads :mode "chrono_v1"))
+   (cons 'threads-unreads `(:types ,slack-activity-feed-types-threads :mode "chrono_v1"
+                                  :unread-only t))
+   (cons 'mentions-unreads `(:types ,slack-activity-feed-types-mentions :mode "chrono_v1"
+                                   :unread-only t))
+   (cons 'starred
+         (lambda ()
+           `(:types ,slack-activity-feed-types-all :mode "chrono_v1"
+                    :channel-section-ids ,slack-activity-feed-starred-channel-section-ids))))
+  "Alist mapping a view name (symbol) to its request params.
+Each value is either a plist of params (`:types', `:mode', `:unread-only',
+`:priority-only', `:channel-section-ids') or a function returning such a
+plist (evaluated each time the view is fetched).  Add your own views
+here or with `add-to-list'."
+  :type '(alist :key-type symbol :value-type (sexp :tag "params plist or function"))
+  :group 'slack)
+
+(defcustom slack-activity-feed-default-view 'all
+  "Default view offered by `slack-activity-feed-show' and
+`slack-activity-feed-switch-view' when you just press RET."
+  :type 'symbol
+  :group 'slack)
+
+(defun slack-activity-feed--view-params (view)
+  "Return the params plist for VIEW.
+VIEW is a symbol from `slack-activity-feed-views', or a params plist,
+or a function returning a params plist."
+  (let ((spec (if (symbolp view)
+                  (cdr (assq view slack-activity-feed-views))
+                view)))
+    (cond
+     ((functionp spec) (funcall spec))
+     ((listp spec) spec)
+     (t nil))))
+
+(defun slack-activity-feed--fields (team params)
+  "Build the alist of multipart form fields for the request from PARAMS."
+  (let ((section-ids (plist-get params :channel-section-ids)))
+    `(("token" . ,(or (slack-team-enterprise-token team) (slack-team-token team)))
+      ("limit" . "20")
+      ("types" . ,(plist-get params :types))
+      ("mode" . ,(or (plist-get params :mode) "chrono_v1"))
+      ("archive_only" . "false")
+      ,@(when section-ids
+          (list (cons "channel_section_ids" section-ids)))
+      ("unread_only" . ,(if (plist-get params :unread-only) "true" "false"))
+      ("priority_only" . ,(if (plist-get params :priority-only) "true" "false"))
+      ("only_salesforce_channels" . "false")
+      ("exclude_automations" . "false")
+      ("automations_only" . "false")
+      ("is_activity_inbox" . "true"))))
+
+(defun slack-activity-feed--build-body (fields &optional cursor)
+  "Build a multipart/form-data body from FIELDS (an alist of name . value).
+Nil-valued fields are skipped.  A list value is joined with commas.
+CURSOR is the optional pagination cursor."
+  (let* ((boundary "----WebKitFormBoundaryemacsSlackActivityFeed")
+         (delim (concat "--" boundary))
+         (part (lambda (name value)
+                 (when value
+                   (let ((v (if (listp value)
+                                 (mapconcat #'identity value ",")
+                               value)))
+                     (concat delim "\r\n"
+                             "Content-Disposition: form-data; name=\""
+                             name "\"\r\n\r\n" v "\r\n"))))))
+    (concat
+     (mapconcat (lambda (f) (or (funcall part (car f) (cdr f)) ""))
+                fields "")
+     (or (funcall part "cursor" cursor) "")
+     (funcall part "_x_reason" "fetchActivityFeed")
+     (funcall part "_x_mode" "online")
+     (funcall part "_x_sonic" "true")
+     (funcall part "_x_app_name" "client")
+     delim "--\r\n")))
+
+(defun slack-activity-feed--boundary ()
+  "The multipart boundary string used by `slack-activity-feed-request'."
+  "----WebKitFormBoundaryemacsSlackActivityFeed")
+
+(cl-defun slack-activity-feed--mode-view
+    (&optional (mode slack-activity-feed-mode-show-only-unread))
+  "Return the view that Activity Feed MODE names, or nil.
+MODE is nil for all activity, t for unread only, or a view name from
+`slack-activity-feed-views'."
+  (and mode (not (eq mode t)) mode))
+
+(cl-defun slack-activity-feed--mode-unread-only-p
+    (&optional (mode slack-activity-feed-mode-show-only-unread))
+  "Return non-nil when Activity Feed MODE shows only unread activity."
+  (if (slack-activity-feed--mode-view mode)
+      (and (plist-get (slack-activity-feed--view-params mode) :unread-only)
+           t)
+    (and mode t)))
 
 (defun slack-activity-feed--jbool (jf)
   "Return nil if JF is JSON false, t otherwise."
@@ -449,12 +580,20 @@ CALLBACK receives a list of `slack-activity' objects."
 
 (defun slack-activity-feed--filter-mode-activities (activities)
   "Return ACTIVITIES visible in the current Activity Feed mode."
-  (if slack-activity-feed-mode-show-only-unread
+  (if (slack-activity-feed--mode-unread-only-p)
       (cl-remove-if-not
        (lambda (activity)
          (oref activity is-unread))
        activities)
     activities))
+
+(defun slack-activity-feed--fetch-mode-watched-activities (team mode callback)
+  "Fetch TEAM's watched-channel entries for Activity Feed MODE.
+CALLBACK receives a list of `slack-activity' objects.  A view shows only
+what Slack returns for it, so CALLBACK then receives nil."
+  (if (slack-activity-feed--mode-view mode)
+      (funcall callback nil)
+    (slack-activity-feed--fetch-watched-activities team callback)))
 
 (defun slack-activity-feed--with-watched-activities (activities team callback)
   "Call CALLBACK with ACTIVITIES plus watched-channel entries for TEAM."
@@ -584,8 +723,8 @@ content."
                                  (plist-get data :items)))
              (pagination (plist-get (plist-get data :response_metadata)
                                     :next_cursor)))
-         (slack-activity-feed--fetch-watched-activities
-          team
+         (slack-activity-feed--fetch-mode-watched-activities
+          team mode
           (lambda (extra-activities)
             (let ((new-snapshot
                    (slack-activity-feed--cache-put-key
@@ -613,7 +752,8 @@ content."
       (let* ((state (slack-team-page-state team key))
              (snapshot (slack-page-state-value state))
              (old-activities (plist-get snapshot :activities)))
-        (unless (and (cadr key) (not (oref activity is-unread)))
+        (unless (or (slack-activity-feed--mode-view (cadr key))
+                    (and (cadr key) (not (oref activity is-unread))))
           (let ((new-activities
                  (slack-activity-feed--apply-event-activities
                   old-activities (list activity))))
@@ -715,7 +855,8 @@ asynchronous request; states missing from it or since advanced are skipped."
              (new-activities
               (slack-activity-feed--merge-activities
                activities old-activities)))
-        (unless (or (and expected-generations
+        (unless (or (slack-activity-feed--mode-view (cadr key))
+                    (and expected-generations
                          (or (null expected)
                              (/= generation
                                  (slack-page-state-generation state))))
@@ -756,8 +897,12 @@ snapshot plus per-watched-channel history calls."
   "Request activity feed for CHANNEL-ID of TEAM.
 Run an action on the data returned with AFTER-SUCCESS.
 CURSOR is the cursor argument.  ON-ERROR is invoked on API or
-transport failure so callers can clear their pending state."
-  (let ((request-mode slack-activity-feed-mode-show-only-unread))
+transport failure so callers can clear their pending state.
+When `slack-activity-feed-mode-show-only-unread' names a view from
+`slack-activity-feed-views', request that view."
+  (let* ((request-mode slack-activity-feed-mode-show-only-unread)
+         (view-params (and (slack-activity-feed--mode-view request-mode)
+                           (slack-activity-feed--view-params request-mode))))
     (cl-labels
         ((fail (&rest args)
            (when (functionp on-error)
@@ -775,19 +920,30 @@ transport failure so callers can clear their pending state."
         :success #'on-success
         :error (lambda (&rest args) (apply #'fail args))
         :data (lambda (token)
-                (let ((mode (if request-mode
-                                "priority_unreads_v1"
-                              "chrono_reads_and_unreads")))
-                  (slack-activity-feed--request-data token mode cursor)))
+                (if view-params
+                    (let ((fields (slack-activity-feed--fields
+                                   team view-params)))
+                      (setcdr (assoc "token" fields) token)
+                      (slack-activity-feed--build-body fields cursor))
+                  (let ((mode (if (slack-activity-feed--mode-unread-only-p
+                                   request-mode)
+                                  "priority_unreads_v1"
+                                "chrono_reads_and_unreads")))
+                    (slack-activity-feed--request-data token mode cursor))))
         :headers (list
                   (cons "content-type"
                         (format "multipart/form-data; boundary=%s"
-                                slack-activity-feed-multipart-boundary))))))))
+                                (if view-params
+                                    (slack-activity-feed--boundary)
+                                  slack-activity-feed-multipart-boundary)))))))))
 
 (defclass slack-activity-feed ()
   ((activities :initarg :activities :initform nil :type (or null list))
    (pagination :initarg :pagination :initform nil :type (or null string))
-   (last :initarg :last :initform nil :type (or null integer))))
+   (last :initarg :last :initform nil :type (or null integer))
+   (view :initarg :view :initform nil :type (or null symbol)
+         :documentation "The `slack-activity-feed-views' name used to fetch
+this feed, reused for pagination.")))
 
 (defun slack-activity-feed--prepare-buffer ()
   "Apply Activity Feed display invariants in the current buffer."
@@ -1265,7 +1421,7 @@ read item."
         (let* ((snapshot
                 (slack-page-state-value (slack-team-page-state team key)))
                (activities (plist-get snapshot :activities)))
-          (if (cadr key)
+          (if (slack-activity-feed--mode-unread-only-p (cadr key))
               (let ((new-activities
                      (cl-remove-if
                       (lambda (activity)
@@ -1554,8 +1710,8 @@ THIS is the slack-activity-feed-buffer instance."
         (pagination (plist-get (plist-get data :response_metadata)
                                :next_cursor)))
     (slack-activity-feed--display-activities activities team pagination)
-    (slack-activity-feed--fetch-watched-activities
-     team
+    (slack-activity-feed--fetch-mode-watched-activities
+     team slack-activity-feed-mode-show-only-unread
      (lambda (extra-activities)
        (let ((snapshot
               (slack-activity-feed--cache-put
@@ -1686,8 +1842,8 @@ Call AFTER-HYDRATION before finishing the current generation."
                (hydrate-rooms (plist-get snapshot :activities))
              (slack-async-barrier-finish barrier))))
       (condition-case hydration-error
-          (slack-activity-feed--fetch-watched-activities
-           team #'merge-watched)
+          (slack-activity-feed--fetch-mode-watched-activities
+           team mode #'merge-watched)
         (error
          (message "slack-activity-feed: watched hydration error: %S"
                   hydration-error)
@@ -1764,6 +1920,7 @@ Call AFTER-HYDRATION before finishing the current generation."
          (snapshot (slack-page-state-value state))
          (activity-feed
           (make-instance 'slack-activity-feed
+                         :view (slack-activity-feed--mode-view mode)
                          :activities (plist-get snapshot :activities)
                          :pagination (plist-get snapshot :pagination)
                          :last nil))
@@ -1775,11 +1932,40 @@ Call AFTER-HYDRATION before finishing the current generation."
      #'slack-activity-feed-render-page-state refresh)
     buffer))
 
-(defun slack-activity-feed-show ()
-  "Show Slack activity feed."
-  (interactive)
+(defun slack-activity-feed--read-view ()
+  "Prompt for an activity feed view, returning the chosen symbol."
+  (let* ((names (mapcar #'car slack-activity-feed-views))
+         (default (cond ((slack-activity-feed--mode-view))
+                        (slack-activity-feed-mode-show-only-unread 'unreads)
+                        (t slack-activity-feed-default-view)))
+         (choice (funcall slack-completing-read-function
+                          "Activity feed view: " names nil t nil nil
+                          (symbol-name default))))
+    (intern choice)))
+
+;;;###autoload
+(defun slack-activity-feed-show (&optional view)
+  "Show Slack activity feed.
+VIEW is a name from `slack-activity-feed-views'; interactively, a prefix
+argument prompts for one.  Without VIEW, show the feed as it was last
+shown: all activity, only unread, or the view last chosen."
+  (interactive (list (and current-prefix-arg
+                          (slack-activity-feed--read-view))))
+  (when view
+    (setq slack-activity-feed-mode-show-only-unread view))
   (slack-activity-feed--present
    (slack-activity-feed--selected-team) t))
+
+(defun slack-activity-feed-switch-view (&optional view)
+  "Re-fetch the activity feed for VIEW.
+Interactively, prompt for a view.  Convenient to filter between views
+(e.g. `unreads', `vip', `threads', `mentions-unreads') without leaving
+the activity feed.  `slack-activity-feed-toggle-unread' returns to all
+activity or only unread."
+  (interactive (list (slack-activity-feed--read-view)))
+  (when view
+    (setq slack-activity-feed-mode-show-only-unread view))
+  (slack-activity-feed-refresh))
 
 (defun slack-activity-feed-refresh ()
   "Refresh and redisplay the Slack activity feed explicitly.
@@ -1977,6 +2163,7 @@ blank lines, so the nearest blank line is not an item boundary."
 (define-key slack-activity-feed-buffer-mode-map (kbd "p") 'slack-feed-goto-prev)
 (define-key slack-activity-feed-buffer-mode-map (kbd "u") 'slack-activity-feed-toggle-unread)
 (define-key slack-activity-feed-buffer-mode-map (kbd "g") 'slack-activity-feed-refresh)
+(define-key slack-activity-feed-buffer-mode-map (kbd "v") 'slack-activity-feed-switch-view)
 
 (defun slack-activity-feed-refresh-unread-summary ()
   "Update `slack-has-unreads' and `slack-unread-count' from Activity feed.
@@ -2229,8 +2416,8 @@ CURSOR) also includes TEAM's watched-channel entries."
              (cond
               ((eq page-activities :failed) (funcall callback nil))
               (cursor (deliver page-activities nil next-cursor))
-              (t (slack-activity-feed--fetch-watched-activities
-                  team
+              (t (slack-activity-feed--fetch-mode-watched-activities
+                  team mode
                   (lambda (extra-activities)
                     (deliver page-activities extra-activities
                              next-cursor))))))))

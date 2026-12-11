@@ -29,6 +29,10 @@
 (require 'slack-event)
 (require 'slack-create-message)
 (require 'slack-message-buffer)
+(require 'slack-conversations)
+(require 'slack-counts)
+(require 'slack-defcustoms)
+(require 'slack-thread)
 
 (defvar slack-alert-icon)
 (declare-function slack-activity-feed-watch-channel-message
@@ -127,6 +131,23 @@ the cache; only the reactions copy needs the old object."
         (oset message reply-users (plist-get payload :reply_users))
         (slack-room-push-message room message team))))
 
+(cl-defmethod slack-event-save-message ((_this slack-message-event) message team)
+  (slack-message-event--follow-own-thread message team)
+  (cl-call-next-method))
+
+(defun slack-message-event--follow-own-thread (message team)
+  "Follow MESSAGE's thread when TEAM's user started it.
+A message sent from another client never goes through
+`slack-thread-send-message', so this is the only place that can notice."
+  (when (and slack-auto-follow-thread-p
+             (not (slack-thread-message-p message))
+             (slack-message-minep message team))
+    (slack-if-let* ((room (slack-room-find message team))
+                    (thread-ts (slack-ts message)))
+        (unless (slack-room-subscribed-thread-p room thread-ts)
+          (slack-room-subscribe-thread room thread-ts)
+          (slack-subscriptions-thread-add room thread-ts team)))))
+
 (cl-defmethod slack-event-update-buffer ((_this slack-message-event) message team)
   "Refresh the buffers affected by the MESSAGE event event for TEAM."
   (slack-message-update-buffer message team))
@@ -173,8 +194,34 @@ the cache; only the reactions copy needs the old object."
                               (slack-message-sender-name message team))
                :category 'slack))))
 
-(cl-defmethod slack-event-notify ((_this slack-message-replied-event) _message _team)
-  "Trigger user notifications for the message replied event event on TEAM.")
+(defun slack-message-event-reply (event team)
+  "Return the reply carried by EVENT, rather than its thread root."
+  (let* ((payload (oref event payload))
+         (reply-payload (plist-get payload :message))
+         (channel (plist-get payload :channel))
+         (room (slack-room-find channel team))
+         (reply-ts (plist-get reply-payload :ts))
+         (thread-ts (plist-get reply-payload :thread_ts))
+         (reply (and room
+                     reply-ts
+                     thread-ts
+                     (not (equal reply-ts thread-ts))
+                     (slack-message-create reply-payload team room))))
+    reply))
+
+(defun slack-message-event-notify-reply (event team)
+  "Notify about the reply carried by EVENT, never its thread root."
+  (when-let ((reply (slack-message-event-reply event team)))
+    (unless (slack-message-minep reply team)
+      (slack-message-notify
+       reply
+       (slack-room-find (oref reply channel) team)
+       team))))
+
+(cl-defmethod slack-event-notify ((this slack-message-replied-event) _message team)
+  "Notify about the reply THIS message replied event carries for TEAM.
+Nothing is notified when the event only carries the thread root."
+  (slack-message-event-notify-reply this team))
 
 (cl-defmethod slack-message-event-update-modeline ((_this slack-message-event) message team)
   "Refresh the modeline after a MESSAGE event event is processed.
@@ -188,6 +235,8 @@ TEAM is the team argument."
             (let* ((buf (slack-buffer-find 'slack-message-buffer team room))
                    (buffer (and buf (slack-buffer-buffer buf)))
                    (focused (and buffer (slack-buffer-in-current-frame buffer))))
+              (when (slack-mpim-p room)
+                (slack-message-event--ensure-mpim-count message room team))
               ;; Own or currently-focused messages must not flag the
               ;; room unread; previously only MPIMs had this guard.
               (when (and not-self (not focused))
@@ -228,18 +277,62 @@ TEAM is the team argument."
 (cl-defmethod slack-message-event-update-modeline ((_this slack-message-deleted-event) _message _team)
   "Refresh the modeline after a message deleted event event is processed."
   (slack-update-modeline))
-(cl-defmethod slack-message-event-update-modeline ((_this slack-message-replied-event) _message _team)
+(cl-defmethod slack-message-event-update-modeline ((this slack-message-replied-event) _message team)
   "Refresh the modeline after a message replied event is processed.
-The base method must not run here: `slack-event-find-message' returns
-the cached thread parent for message_replied, and the base
-bookkeeping would re-count the parent's mention and flag the channel
-unread once per reply."
-  (slack-update-modeline))
+The base method must not run on the message it is given:
+`slack-event-find-message' returns the cached thread parent for
+message_replied, and the base bookkeeping would re-count the parent's
+mention and flag the channel unread once per reply.  It runs only on
+the reply itself, when THIS event carries one (see
+`slack-message-event-reply')."
+  (slack-if-let* ((reply (slack-message-event-reply this team)))
+      (cl-call-next-method this reply team)
+    (slack-update-modeline)))
+
+(defun slack-message-event-ai-complete-p (event)
+  "Return non-nil when EVENT carries a completed Slack AI response."
+  (let* ((payload (oref event payload))
+         (message (plist-get payload :message))
+         (context (plist-get message :ai_context)))
+    (equal "complete" (plist-get context :result_status))))
+
+(defvar slack-message-event-notified-ai-responses
+  (make-hash-table :test #'equal)
+  "AI response identities already sent as notifications this session.")
+
+(defun slack-message-event-ai-notification-key (message team)
+  "Return the stable identity for MESSAGE's AI response in TEAM."
+  (list (and (slot-boundp team 'id) (oref team id))
+        (oref message channel)
+        (slack-ts message)))
+
+(cl-defmethod slack-event-notify
+    ((this slack-message-changed-event) message team)
+  ;; Slackbot streams one AI reply through repeated message_changed events.
+  ;; Notify only when the final response is available, not for each partial
+  ;; update (the initial `ai' event already announces "Thinking...").
+  (when (slack-message-event-ai-complete-p this)
+    (slack-if-let* ((room (slack-room-find message team)))
+        (let ((key (slack-message-event-ai-notification-key message team)))
+          (unless (gethash key slack-message-event-notified-ai-responses)
+            (puthash key t slack-message-event-notified-ai-responses)
+            (slack-message-notify message room team))))))
 
 (cl-defmethod slack-event-update-ui ((this slack-message-event) message team)
   "Refresh UI surfaces affected by the MESSAGE event event on TEAM."
-  (cl-call-next-method)
-  (slack-message-event-update-modeline this message team))
+  ;; Some Slack websocket deliveries expose `message_replied' as a generic
+  ;; message event even though their primary message is the thread root. Do
+  ;; not let generic dispatch notify that root.
+  (slack-event-update-buffer this message team)
+  (let ((reply-event-p (equal "message_replied"
+                             (plist-get (oref this payload) :subtype)))
+        (reply (and (equal "message_replied"
+                           (plist-get (oref this payload) :subtype))
+                    (slack-message-event-reply this team))))
+    (if reply-event-p
+        (slack-message-event-notify-reply this team)
+      (slack-event-notify this message team))
+    (slack-message-event-update-modeline this (or reply message) team)))
 
 (cl-defmethod slack-message-event-retrieve-users ((this slack-bot-message-event) _message team cb)
   "Fetch the users referenced by the bot message event event in TEAM.
@@ -261,14 +354,30 @@ CB is the cb argument."
                                  :after-success cb)
       (funcall cb))))
 
+(defun slack-message-event--ensure-mpim-count (message room team)
+  "Add a local unread-count entry for a newly discovered MPIM."
+  (when (and (slack-mpim-p room)
+             (oref team counts))
+    (let ((counts (oref team counts)))
+      (unless (slack-counts-find (oref counts mpims) (oref room id))
+        (oset counts mpims
+              (cons (make-instance 'slack-counts-conversation
+                                   :id (oref room id)
+                                   :latest (slack-ts message))
+                    (oref counts mpims)))))))
+
 (cl-defmethod slack-event-update ((this slack-message-event) team)
   "Apply THIS message event event to TEAM's in-memory state."
   (let* ((message (slack-event-find-message this team)))
     (when message
-      (slack-event-save-message this message team)
-      (cl-labels
-          ((update () (slack-event-update-ui this message team)))
-        (slack-message-event-retrieve-users this message team #'update)))))
+      (slack-room-find-or-fetch
+       (oref message channel)
+       team
+       (lambda (_room)
+         (slack-event-save-message this message team)
+         (cl-labels
+             ((update () (slack-event-update-ui this message team)))
+           (slack-message-event-retrieve-users this message team #'update)))))))
 
 (provide 'slack-message-event)
 ;;; slack-message-event.el ends here

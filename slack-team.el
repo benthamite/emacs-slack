@@ -33,6 +33,7 @@
 (declare-function emojify-create-emojify-emojis "emojify")
 (declare-function slack-start "slack")
 (defvar emojify--user-emojis-regexp)
+(defvar emojify-user-emojis)
 
 (defvar slack-current-team nil)
 (defvar slack-completing-read-function)
@@ -70,6 +71,11 @@
    (message-id :initform 0)
    (subscribed-channels :initarg :subscribed-channels
                         :type list :initform nil)
+   (priority-users :initform (make-hash-table :test 'equal)
+                   :documentation "Hash-set of VIP/priority user IDs.
+Populated by `slack-vip-list-update', the `users.priority.add'/
+`remove' calls, and the user plist field named by
+`slack-user-vip-field' when users are cached.")
    (typing :initform nil)
    (typing-timer :initform nil)
    (reminders :initform nil :type list)
@@ -118,6 +124,7 @@
    (animate-image :initarg :animate-image :initform nil :type boolean)
    (dnd-status :initform (make-hash-table :test 'equal))
    (presence :initform (make-hash-table :test 'equal))
+   (pending-user-fetches :initform (make-hash-table :test 'equal))
    (disable-block-format :initform nil :initarg :disable-block-format :type boolean)
    (user-prefs :initform nil)
    ))
@@ -189,8 +196,13 @@ Slot symbols in EXCEPT are excluded from the kill."
 (defun slack-team-find-by-domain (team-domain)
   "Go from TEAM-DOMAIN to team."
   (--find
-   (equal team-domain (oref it domain))
+   (equal team-domain (slack-team-domain it))
    (hash-table-values slack-teams-by-token)))
+
+(defun slack-team-domain (team)
+  "Return TEAM's domain, or nil when the slot is unset."
+  (when (and team (slot-boundp team 'domain))
+    (oref team domain)))
 
 (cl-defmethod slack-team--delete ((this slack-team))
   "Remove THIS team from the global token/id registries."
@@ -235,6 +247,11 @@ selection in `slack-current-team'."
   "Return non-nil when TEAM's websocket is connected."
   (oref (oref team ws) connected))
 
+(defun slack-team-connected-list ()
+  "Return the registered teams whose websocket is connected."
+  (cl-remove-if-not #'slack-team-connectedp
+                    (hash-table-values slack-teams-by-token)))
+
 (defun slack-team-modeline-enabledp (team)
   "Return non-nil when TEAM should contribute to the modeline."
   (oref team modeline-enabled))
@@ -266,10 +283,32 @@ selection in `slack-current-team'."
         (setq message-id 1)
       (cl-incf message-id))))
 
+(defun slack-team--emoji-downloads-ready-p (paths)
+  "Return non-nil when PATHS exist and their callbacks have run.
+The curl process creates its output file before invoking its success callback,
+so checking files alone can rebuild emojify before the user emoji alist is
+current."
+  (let ((images (make-hash-table :test #'equal)))
+    (dolist (emoji emojify-user-emojis)
+      (let ((image (cdr (assoc "image" (cdr emoji)))))
+        (when image (puthash image t images))))
+    (and (cl-every #'file-exists-p paths)
+         (cl-every (lambda (path) (gethash path images)) paths))))
+
+(defun slack-team-redraw-visible-emoji-buffers (team)
+  "Redraw visible TEAM message buffers after emoji images become ready."
+  (let ((buffers (slot-value team 'slack-message-buffer)))
+    (when (and (fboundp 'slack-buffer-buffer)
+               (fboundp 'slack-buffer-redraw)
+               (hash-table-p buffers))
+      (dolist (buffer-object (hash-table-values buffers))
+        (let ((buffer (slack-buffer-buffer buffer-object)))
+          (when (get-buffer-window buffer t)
+            (slack-buffer-redraw buffer-object)))))))
+
 (defun slack-team-watch-emoji-download-complete (team paths)
   "Finalize emoji download for TEAM once every file in PATHS exists."
-  (if (eq (length (cl-remove-if #'identity (mapcar #'file-exists-p paths)))
-          0)
+  (if (slack-team--emoji-downloads-ready-p paths)
       (when (timerp (oref team emoji-download-watch-timer))
         (cancel-timer (oref team emoji-download-watch-timer))
         (oset team emoji-download-watch-timer nil)
@@ -279,6 +318,7 @@ selection in `slack-current-team'."
         ;; emojify creates a regex larger than emacs can handle
         ;; but it works fine with its simple (github) style regex
         (when (> (length paths) 1500) (setq emojify--user-emojis-regexp nil))
+        (slack-team-redraw-visible-emoji-buffers team)
         )))
 
 (cl-defmethod slack-team-token ((this slack-team))
@@ -298,20 +338,6 @@ selection in `slack-current-team'."
 This seems necessary for allowing api call to still carry d-s.
 TODO I should experiment to see if api calls require cookies."
   (nth 0 (s-split ";" (oref this cookie))))
-
-(cl-defmethod slack-team-d-s-cookie ((this slack-team))
-  "Get d-s cookie useful to authenticate to websocket.
-THIS is the slack-team instance."
-  (ignore-errors (s-trim (s-replace ";" "" (nth 0 (s-split "lc=" (nth 1 (s-split "d-s=" (oref this cookie)))))))))
-
-(cl-defmethod slack-team-lc-cookie ((this slack-team))
-  "Get lc cookie useful to authenticate to websocket.
-THIS is the slack-team instance."
-  (or
-   (ignore-errors
-     (s-trim (s-replace ";" "" (nth 1 (s-split "lc=" (nth 1 (s-split "d-s=" (oref this cookie))))))))
-   ;; assuming we can default to d-s if not present because I am not sure if it is always needed
-   (slack-team-d-s-cookie this)))
 
 (cl-defmethod slack-team-missing-user-ids ((this slack-team) user-ids)
   "Return the subset of USER-IDS not yet cached in THIS team's users table."
@@ -370,16 +396,25 @@ bindings."
 A nil ID means the rtm.connect handshake never succeeded."
   (null (oref team id)))
 
+(cl-defmethod slack-team-priority-users ((this slack-team))
+  (oref this priority-users))
+
 (cl-defmethod slack-team-users ((this slack-team))
   "Return the list of cached user plists for THIS team."
   (hash-table-values (oref this users)))
+
+(declare-function slack-vip-sync-users "slack-vip" (team users))
 
 (cl-defmethod slack-team-set-users ((this slack-team) users)
   "Add or replace USERS in THIS team's user cache, keyed by user id."
   (cl-loop for user in users
            do (puthash (plist-get user :id)
                        user
-                       (oref this users))))
+                       (oref this users)))
+  ;; Sync VIP/priority set from the cached users' VIP field, when the
+  ;; VIP module is loaded.  Guarded so slack-team can be used without it.
+  (when (fboundp 'slack-vip-sync-users)
+    (slack-vip-sync-users this users)))
 
 (cl-defmethod slack-team-set-bots ((this slack-team) bots)
   "Add or replace BOTS in THIS team's bot cache, keyed by bot id."

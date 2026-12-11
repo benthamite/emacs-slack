@@ -31,9 +31,19 @@
 (require 'diary-lib)
 (require 'websocket)
 (require 'dash)
+(require 's)
 
-(defvar slack-completing-read-function)
-(defvar slack-buffer-function)
+(defvar slack-completing-read-function #'completing-read
+  "Function used to read a value from the minibuffer.
+It is called with the same arguments as `completing-read'; set it to
+an `ivy'- or `helm'-style function to use that completion UI.")
+
+(defvar slack-buffer-function #'switch-to-buffer
+  "Function used to display a slack buffer.")
+
+;; The defaults above must carry values: a bare (defvar x) byte-compiles
+;; to nothing, so the compiled modules would leave the variables void and
+;; let-bindings from lexically-bound files would not reach their users.
 (defvar slack-next-page-token "[Next page]")
 (defvar slack-current-buffer)
 
@@ -170,7 +180,7 @@ BODY is the body argument."
 (cl-defgeneric slack-buffer-unfollow-message (&rest args))
 (cl-defgeneric slack-buffer-update (&rest args))
 (cl-defgeneric slack-buffer-update-last-read (&rest args))
-(cl-defgeneric slack-buffer-update-lastest (&rest args))
+(cl-defgeneric slack-buffer-update-latest (&rest args))
 (cl-defgeneric slack-buffer-update-mark (&rest args))
 (cl-defgeneric slack-buffer-update-mark-request (&rest args))
 (cl-defgeneric slack-buffer-update-marker-overlay (&rest args))
@@ -298,7 +308,6 @@ BODY is the body argument."
 (cl-defgeneric slack-pinned-items-buffer-insert-items (&rest args))
 (cl-defgeneric slack-reaction-delete (&rest args))
 (cl-defgeneric slack-reaction-equalp (&rest args))
-(cl-defgeneric slack-reaction-fetch-users (&rest args))
 (cl-defgeneric slack-reaction-find (&rest args))
 (cl-defgeneric slack-reaction-help-text (&rest args))
 (cl-defgeneric slack-reaction-join (&rest args))
@@ -368,7 +377,6 @@ BODY is the body argument."
 (cl-defgeneric slack-team-connectedp (&rest args))
 (cl-defgeneric slack-team-cookie (&rest args))
 (cl-defgeneric slack-team-d-cookie (&rest args))
-(cl-defgeneric slack-team-d-s-cookie (&rest args))
 (cl-defgeneric slack-team-disconnect (&rest args))
 (cl-defgeneric slack-team-enterprise-token (&rest args))
 (cl-defgeneric slack-team-equalp (&rest args))
@@ -379,7 +387,6 @@ BODY is the body argument."
 (cl-defgeneric slack-team-ims (&rest args))
 (cl-defgeneric slack-team-inc-message-id (&rest args))
 (cl-defgeneric slack-team-kill-buffers (&rest args))
-(cl-defgeneric slack-team-lc-cookie (&rest args))
 (cl-defgeneric slack-team-mark-as-read-immediatelyp (&rest args))
 (cl-defgeneric slack-team-missing-user-ids (&rest args))
 (cl-defgeneric slack-team-name (&rest args))
@@ -674,33 +681,47 @@ Note the input timestamp must drop the last 6 digits.
     (use-local-map newmap)))
 
 
+(defconst slack-permalink-regexp
+  "\\`https://\\(.*\\)\\.slack\\.com/\\(?:[^/]*/\\)?archives/\\([^/?#]+\\)\\(?:/p\\([0-9]+\\)\\)?"
+  "Regexp matching a Slack permalink.
+Subexpression 1 is the team domain, 2 the room id and 3 the message
+timestamp.  A room-level link stops at the room id and has no
+timestamp.  The domain is whatever stands before =.slack.com=, so it
+also covers enterprise grid links, whose host is
+=<organization>.enterprise.slack.com=.")
+
 (defun slack-permalink-to-info (permalink)
   "Turn Slack PERMALINK into (:team-domain :room-id :ts :thread-ts).
+A room-level permalink, one without the /p<timestamp> part, gives :ts
+and :thread-ts nil.  PERMALINK that is not a Slack link gives nil.
 
->> (slack-permalink-to-info
-\"https://clojurians.slack.com/archives/C099W16KZ/p1730182493679269\")
-=> (:team-domain \"clojurians\" :room-id \"C099W16KZ\"
-:ts \"1730182493.679269\" :thread-ts \"1730182493.679269\")"
+>> (slack-permalink-to-info \"https://clojurians.slack.com/x-p0731283237333-1533439499937-7343247531848/archives/C099W16KZ/p1730182493679269\")
+=> (:team-domain \"clojurians\" :room-id \"C099W16KZ\" :ts \"1730182493.679269\" :thread-ts nil)
+>> (slack-permalink-to-info \"https://clojurians.slack.com/archives/C099W16KZ/p1730182493679269?thread_ts=1730182493.679269&cid=C099W16KZ\")
+=> (:team-domain \"clojurians\" :room-id \"C099W16KZ\" :ts \"1730182493.679269\" :thread-ts \"1730182493.679269\")
+>> (slack-permalink-to-info \"https://clojurians.slack.com/archives/C099W16KZ\")
+=> (:team-domain \"clojurians\" :room-id \"C099W16KZ\" :ts nil :thread-ts nil)"
   (with-demoted-errors "slack-permalink-to-info: failed with %S"
-    (let* ((_ (string-match "https://\\(.*\\).slack.com/\\(?:[^/]*/\\)?archives/\\(.*\\)/p\\(.*\\)" permalink))
-           (team-domain (match-string 1 permalink))
-           (room-id (match-string 2 permalink))
-           (ts-s (match-string 3 permalink))
-           (ts (--> ts-s
-                    (s-split "?" it)
-                    (car it)
-                    (concat (substring it 0 (- (length it) 6)) "." (substring it (- (length it) 6) (length it)))))
-           ;; Only thread permalinks carry thread_ts; defaulting it to
-           ;; TS would route plain messages through the thread-open
-           ;; path and fabricate pseudo thread parents downstream.
-           (thread-ts (when (string-match "thread_ts=\\([0-9]*\\.[0-9]*\\)" ts-s)
-                        (match-string 1 ts-s))))
-      (list
-       :team-domain team-domain
-       :room-id room-id
-       :ts ts
-       :thread-ts thread-ts
-       ))))
+    (when (string-match slack-permalink-regexp permalink)
+      (let* ((team-domain (match-string 1 permalink))
+             (room-id (match-string 2 permalink))
+             (digits (match-string 3 permalink))
+             (ts (when digits
+                   (concat (substring digits 0 (- (length digits) 6))
+                           "."
+                           (substring digits (- (length digits) 6)))))
+             ;; Only thread permalinks carry thread_ts; defaulting it to
+             ;; TS would route plain messages through the thread-open
+             ;; path and fabricate pseudo thread parents downstream.
+             ;; This match clobbers the groups above, so read them first.
+             (thread-ts (when (and ts (string-match "thread_ts=\\([0-9]*\\.[0-9]*\\)"
+                                                    permalink))
+                          (match-string 1 permalink))))
+        (list
+         :team-domain team-domain
+         :room-id room-id
+         :ts ts
+         :thread-ts thread-ts)))))
 
 (defun slack-info-to-permalink (info)
   "Turn Slack INFO (:team-domain :room-id :ts :thread-ts) into permalink.
@@ -712,7 +733,7 @@ Note the input timestamp must drop the last 6 digits.
 :thread-ts \"1730182493.679269\"))
 => \"https://clojurians.slack.com/archives/C099W16KZ/\
 p1730182493679269?thread_ts=1730182493.679269&cid=C099W16KZ\""
-  (with-demoted-errors "slack-permalink-to-info: failed with %S"
+  (with-demoted-errors "slack-info-to-permalink: failed with %S"
     (let ((thread-ts (plist-get info :thread-ts)))
       (format
        "https://%s.slack.com/archives/%s/p%s%s"
@@ -772,6 +793,19 @@ Emacs 29 introduced built-in Unicode emoji display and the
 `emoji-search'/`emoji-insert' commands, making the external
 `emojify' package unnecessary."
   (>= emacs-major-version 29))
+
+(defun slack-uuid ()
+  "Return a random version 4 UUID, as a string in lower case.
+Slack's clients give one to each message they send, as its
+client_msg_id."
+  (let ((bytes (cl-loop repeat 16 collect (random 256))))
+    ;; RFC 9562: version 4 in the high nibble of byte 6, variant 10 in
+    ;; the high bits of byte 8.
+    (setf (nth 6 bytes) (logior #x40 (logand (nth 6 bytes) #x0f))
+          (nth 8 bytes) (logior #x80 (logand (nth 8 bytes) #x3f)))
+    (apply #'format (concat "%02x%02x%02x%02x-%02x%02x-%02x%02x-"
+                            "%02x%02x-%02x%02x%02x%02x%02x%02x")
+           bytes)))
 
 (provide 'slack-util)
 ;;; slack-util.el ends here

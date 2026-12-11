@@ -46,6 +46,7 @@
 (declare-function slack-file-list-handle-created "slack-file-list-buffer")
 (declare-function slack-file-list-handle-deleted "slack-file-list-buffer")
 (declare-function slack-file-list-handle-unshared "slack-file-list-buffer")
+(require 'slack-vip)
 (require 'slack-star)
 (require 'slack-message-notification)
 (require 'slack-room-buffer)
@@ -62,6 +63,7 @@
 (require 'slack-thread-event)
 (require 'slack-defcustoms)
 (require 'dash)
+(require 'slack-all-threads-buffer)
 
 (defconst slack-api-test-url "https://slack.com/api/api.test")
 (defconst slack-rtm-connect-url "https://slack.com/api/rtm.connect")
@@ -332,7 +334,9 @@ successful connection."
          (url (oref ws reconnect-url)))
     (slack-log "Reconnect with reconnect-url" team)
     (oset ws reconnect-url "")
-    (slack-ws-open ws team :ws-url url)))
+    (slack-ws-open ws team
+                   :ws-url url
+                   :on-open (lambda () (slack-ws-on-open team t)))))
 
 (defvar slack--lock-user-list-update nil
   "Lock expensive user list request to run less often.
@@ -455,36 +459,6 @@ Do so only while SCHEDULE still owns the room's background work."
             (error (fail request-error)))
         (release-snapshot)))))
 
-(defun slack-ws-on-reconnect-open (team-id)
-  "Refresh data after websocket reconnection for TEAM-ID.
-This also closes unnecessary buffers and refresh message buffer contents."
-  (let* ((team (slack-team-find team-id)))
-    (slack-conversations-list-update team)
-    (slack-counts-update team)
-    ;; Delay 3s: let conversations-list and counts finish first, since
-    ;; user-list is large and would compete for the same rate-limit budget.
-    (run-with-timer 3 nil #'slack--update-user-list-with-lock
-                    team)
-    (slack-team-presence-query-and-subscribe team)
-    (slack-dnd-status-team-info team)
-    (when (hash-table-p (oref team slack-message-buffer))
-      (cl-loop for sb in (hash-table-values (oref team slack-message-buffer))
-               do (slack-if-let* ((buffer (and sb (slack-buffer-buffer sb)))
-                                  (live-p (buffer-live-p buffer)))
-                      (slack-buffer-load-missing-messages sb))))
-
-    (slack-team-kill-buffers
-     team :except '(slack-message-buffer
-                    slack-thread-message-buffer
-                    slack-message-edit-buffer
-                    slack-message-share-buffer
-                    slack-room-message-compose-buffer
-                    slack-search-result-buffer-mode
-                    slack-pinned-items-buffer-mode))
-    ;; Delay 5s: counts-update must complete first so we know which
-    ;; channels have unreads; also avoids piling onto the rate limit.
-    (run-with-timer 5 nil #'slack-prefetch-unread-channels team)))
-
 (defun slack-ws--reconnect (team-id &optional force)
   "Reconnect the websocket for TEAM-ID, honoring retry limits unless FORCE."
   (let* ((team (slack-team-find team-id))
@@ -509,7 +483,7 @@ This also closes unnecessary buffers and refresh message buffer contents."
              (oset team self-name (plist-get self-data :name))
              (slack-ws-open ws team
                             :on-open #'(lambda ()
-                                         (slack-ws-on-reconnect-open team-id))))))
+                                         (slack-ws-on-open team t))))))
       (if (and (not force) (slack-ws-reconnect-count-exceed-p ws))
           (slack-ws-abort-reconnect team-id)
         (progn
@@ -1221,6 +1195,106 @@ represent activity."
          )
     (puthash (oref team id) (run-with-timer 7 t 'slack-request-set-presence team "auto") slack-presence-timers)))
 
+(defun slack-refresh-thread-subscriptions (team)
+  "Re-read TEAM's followed threads from the server and apply them locally.
+A thread followed in another client, or while this Emacs was
+offline, is only known to Slack, so every connection re-reads the
+list.  Rooms must already be known: a thread in a room we do not
+hold is skipped."
+  (slack-subscriptions-thread-get-view
+   team
+   nil
+   (lambda (_total _new threads has-more)
+     ;; The listing is only authoritative when it is complete: a thread we
+     ;; forget here is not reported again, so a partial answer would lose
+     ;; the pages we have not fetched yet.
+     (unless has-more
+       (--each
+           (append (hash-table-values (oref team channels))
+                   (hash-table-values (oref team groups))
+                   (hash-table-values (oref team ims)))
+         (slack-room-forget-subscribed-threads it)))
+     (--each threads
+       (let* ((root (oref it root-msg))
+              (room (slack-room-find (oref root channel) team))
+              (thread-ts (slack-ts root)))
+         (when room
+           ;; recorded on the room, so a followed thread whose root is
+           ;; older than the loaded history is not lost
+           (slack-room-subscribe-thread room thread-ts)
+           (slack-if-let* ((message (slack-room-find-message room thread-ts)))
+               (oset message subscribed t))))))))
+
+(defun slack-ws-on-open (team reconnect-p)
+  "Reload TEAM now that a websocket opened.
+Set RECONNECT-P when the opening follows a reconnection."
+  (cl-labels
+      ((on-emoji-download (paths)
+         (oset team
+               emoji-download-watch-timer
+               (run-with-idle-timer 5 t
+                                    #'slack-team-watch-emoji-download-complete
+                                    team paths))))
+    (if reconnect-p
+        (progn
+          (slack-conversations-list-update-quick team)
+          ;; rooms are already known from the first connection, so the
+          ;; subscriptions can be re-read without fetching the whole
+          ;; room list again
+          (slack-refresh-thread-subscriptions team)
+          ;; a first connection fetches users as it meets them; the whole
+          ;; list, dozens of pages on a large workspace, is only refreshed
+          ;; on reconnection, delayed so that it does not compete with the
+          ;; room lists for the rate limit
+          (run-with-timer 3 nil #'slack--update-user-list-with-lock
+                          team)
+          ;; we don't care if our user list is stale at this point, we try to sub and query presence
+          (slack-team-presence-query-and-subscribe team)
+          (when (hash-table-p (oref team slack-message-buffer))
+            (cl-loop for sb in (hash-table-values (oref team slack-message-buffer))
+                     do (slack-if-let* ((buffer (and sb (slack-buffer-buffer sb)))
+                                        (live-p (buffer-live-p buffer)))
+                            (slack-buffer-load-missing-messages sb))))
+
+          (slack-team-kill-buffers
+           team :except '(slack-message-buffer
+                          slack-thread-message-buffer
+                          slack-message-edit-buffer
+                          slack-message-share-buffer
+                          slack-room-message-compose-buffer
+                          slack-search-result-buffer-mode
+                          slack-pinned-items-buffer-mode))
+          ;; Delay 5s: counts-update must complete first so we know which
+          ;; channels have unreads; also avoids piling onto the rate limit.
+          (run-with-timer 5 nil #'slack-prefetch-unread-channels team))
+      ;; data to load only on new connections
+      (progn
+        (slack-conversations-list-update
+         team
+         (lambda (team)
+           ;; the room lists are in, so the subscriptions can be
+           ;; matched against the rooms we just learned about
+           (slack-refresh-thread-subscriptions team)))
+        (when slack-buffer-emojify
+          (if (slack-native-emoji-p)
+              (progn
+                (slack-emoji-fetch-master-data-async team)
+                (slack-fetch-team-emojis team))
+            (slack-download-emoji team #'on-emoji-download)))))
+    (slack-counts-update team)
+    (slack-dnd-status-team-info team)
+    (slack-vip-list-update team)
+    ;; the saved for later list is the only source of
+    ;; the starred state: `conversations.history' does
+    ;; not carry `is_starred' since saved items
+    ;; replaced stars
+    (slack-stars-list-request team)
+    (slack-command-list-update team)
+    (slack-usergroup-list-update team)
+    (slack-update-modeline)
+    (slack-maybe-start-presence-timer team)
+    ))
+
 (defun slack-authorize (team &optional error-callback success-callback)
   "Authorize TEAM with Slack, invoking ERROR-CALLBACK or SUCCESS-CALLBACK.
 A new authorization is suppressed only while a previous one is
@@ -1255,28 +1329,7 @@ accepts."
               (slack-log "Authorization Finished" team)
               (if success-callback
                   (funcall success-callback data)
-                (cl-labels
-                    ((on-emoji-download (paths)
-                       (oset team
-                             emoji-download-watch-timer
-                             (run-with-idle-timer 5 t
-                                                  #'slack-team-watch-emoji-download-complete
-                                                  team paths)))
-                     (on-open ()
-                       (slack-conversations-list-update team)
-                       (slack-counts-update team)
-                       ;; (slack-user-list-update team)
-                       (slack-dnd-status-team-info team)
-                       (when slack-buffer-emojify
-                         (if (slack-native-emoji-p)
-                             (progn
-                               (slack-emoji-fetch-master-data-async team)
-                               (slack-fetch-team-emojis team))
-                           (slack-download-emoji team #'on-emoji-download)))
-                       (slack-command-list-update team)
-                       (slack-usergroup-list-update team)
-                       (slack-update-modeline)
-                       (slack-maybe-start-presence-timer team)))
+                (cl-labels ((on-open () (slack-ws-on-open team nil)))
                   (let ((self (plist-get data :self))
                         (team-data (plist-get data :team)))
                     (oset team id (plist-get team-data :id))
@@ -1383,16 +1436,17 @@ AFTER-SUCCESS is the after-success argument."
   (let ((team (or team (slack-team-select))))
     (when slack-update-quick (slack-conversations-list-update-quick team))
     (cl-labels
+        ;; called once per conversation type
         ((success (channels groups ims)
            (slack-team-set-channels team channels)
            (slack-team-set-groups team groups)
            (slack-team-set-ims team ims)
+           (when ims
+             (slack-user-info-request (--map (oref it user) ims) team)))
+         ;; called once, when every type is in
+         (after-all ()
            (slack-team-set-conversations-loaded team)
            (slack-counts-update team)
-           (slack-user-info-request
-            (mapcar #'(lambda (im) (oref im user))
-                    (slack-team-ims team))
-            team)
            (when (functionp after-success)
              (funcall after-success team))
            (message ">> Slack is ready!")
@@ -1402,8 +1456,7 @@ AFTER-SUCCESS is the after-success argument."
                       team :level 'info)
            (slack-log "Slack Im List Updated"
                       team :level 'info)))
-      (slack-conversations-list--safe-for-rate-limiting team #'success
-                                                        ))))
+      (slack-conversations-list--safe-for-rate-limiting team #'success #'after-all))))
 
 (defun slack-im-list-update (&optional team after-success)
   "Update TEAM list of private slack conversations.

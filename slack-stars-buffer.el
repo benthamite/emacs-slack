@@ -25,6 +25,7 @@
 ;;; Code:
 
 (require 'eieio)
+(require 'dash)
 (require 'slack-util)
 (require 'slack-team)
 
@@ -42,6 +43,9 @@ Message-region bindings (active when point is on a saved item):
 \\{slack-message-keymap}
 Buffer-wide bindings:
 \\{slack-stars-buffer-mode-map}"
+  ;; every message here is saved for later, so the starred highlight
+  ;; would cover the whole buffer without telling the reader anything
+  (setq-local slack-highlight-starred-messages nil)
   (add-hook 'post-command-hook #'slack-buffer--maybe-load-more-at-end nil t))
 
 (defface slack-stars-todo-label-face
@@ -224,14 +228,16 @@ the URL."
   'slack-stars-buffer)
 
 (cl-defmethod slack-buffer-toggle-email-expand ((this slack-stars-buffer) file-id)
-  "Toggle the expanded/collapsed state of THIS buffer.
-FILE-ID is the file-id argument."
+  "Expand or fold the email FILE-ID of the saved message at point in THIS.
+The buffer shows the saved messages themselves, which their fetch keeps
+in their room, so the file is found in the message, as in a room buffer."
   (slack-if-let* ((team (slack-buffer-team this))
                   (ts (get-text-property (point) 'ts))
-                  (items (slack-star-items (oref team star)))
-                  (item (cl-find-if #'(lambda (e) (string= ts (slack-ts e)))
-                                    items))
-                  (file (slack-star-item-file item file-id)))
+                  (room-id (get-text-property (point) 'room-id))
+                  (room (slack-room-find room-id team))
+                  (message (slack-room-find-message room ts))
+                  (file (cl-find-if #'(lambda (e) (string= (oref e id) file-id))
+                                    (oref message files))))
       (progn
         (oset file is-expanded (not (oref file is-expanded)))
         (slack-buffer--replace this ts))))
@@ -726,6 +732,7 @@ since each saved item may belong to a different room."
 
 (define-key slack-stars-buffer-mode-map (kbd "f") 'slack-saved-items-cycle-filter)
 (define-key slack-stars-buffer-mode-map (kbd "G") 'slack-saved-items-refresh-buffer)
+(define-key slack-stars-buffer-mode-map (kbd "g") 'slack-saved-items-refresh-buffer)
 
 (provide 'slack-stars-buffer)
 ;;; slack-stars-buffer.el ends here

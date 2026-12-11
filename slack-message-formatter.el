@@ -56,6 +56,23 @@
     (define-key keymap [mouse-1] #'slack-reaction-toggle)
     keymap))
 
+;; `slack-star' is not required here: it pulls in the buffer layer,
+;; which is built on this formatter.
+(declare-function slack-team-saved-message-p "slack-star"
+                  (team ts &optional room-id))
+
+(defun slack-message-highlight-starred-p (message team)
+  "Non-nil when MESSAGE should be drawn with the starred highlight.
+A message saved before this session carries nothing on its own
+`is-starred' slot, since the history payload does not repeat the saved
+state, so TEAM's saved for later list is consulted as well."
+  (and slack-highlight-starred-messages
+       (or (slack-message-starred-p message)
+           (and (fboundp 'slack-team-saved-message-p)
+                (slack-team-saved-message-p team
+                                            (slack-ts message)
+                                            (oref message channel))))))
+
 (cl-defgeneric slack-buffer-toggle-reaction (buffer reaction)
   "Toggle REACTION on the current message of BUFFER.")
 
@@ -94,39 +111,51 @@ property rendering."
                 'help-echo #'slack-reaction-help-echo)))
 
 (cl-defmethod slack-message-to-string ((m slack-message) team)
-  "Create a propertized string for the message M of TEAM."
+  "Create a propertized string for the message M of TEAM.
+
+The attachment and file parts are marked with the
+`slack-message-preview' property, so that `slack-message-fold'
+can fold them (see `slack-message-toggle-preview-fold')."
   (let* ((header (slack-message-header m team))
-         (attachment (mapconcat #'(lambda (attachment)
-                                    (slack-message-to-string attachment team))
-                                (when slack-show-attachments-p (oref m attachments))
-                                "\n"))
+         (attachment (propertize
+                      (mapconcat #'(lambda (attachment)
+                                     (slack-message-to-string attachment team))
+                                 (when slack-show-attachments-p (oref m attachments))
+                                 "\n")
+                      'slack-message-preview t))
          (body (format "%s%s"
                        (if (slack-message-display-thread-sign-p m team)
                            slack-visible-thread-sign
                          "")
                        (slack-message-body m team)))
          (files (let ((ts (slack-ts m)))
-                  (mapconcat #'(lambda (file)
-                                 (slack-message-to-string file ts team))
-                             (oref m files)
-                             "\n\n")))
+                  (propertize
+                   (mapconcat #'(lambda (file)
+                                  (slack-message-to-string file ts team))
+                              (oref m files)
+                              "\n\n")
+                   'slack-message-preview t)))
          (reactions (mapconcat #'(lambda (r) (slack-reaction-to-string r team))
                                (slack-message-reactions m)
                                " "))
          (thread (slack-thread-to-string m team)))
-    (propertize
-     (slack-format-message (propertize header
-                                       'slack-message-header t)
-                           (if (oref m deleted-at)
-                               (slack-message-put-deleted-property body)
-                             body)
-                           files
-                           attachment
-                           (if (slack-string-blankp reactions) reactions
-                             (concat "\n" reactions))
-                           (if (slack-string-blankp thread) thread
-                             (concat "\n" thread)))
-     'permalink (oref m permalink))))
+    (let ((text
+           (propertize
+            (slack-format-message (propertize header
+                                              'slack-message-header t)
+                                  (if (oref m deleted-at)
+                                      (slack-message-put-deleted-property body)
+                                    body)
+                                  files
+                                  attachment
+                                  (if (slack-string-blankp reactions) reactions
+                                    (concat "\n" reactions))
+                                  (if (slack-string-blankp thread) thread
+                                    (concat "\n" thread)))
+            'permalink (oref m permalink))))
+      (if (slack-message-highlight-starred-p m team)
+          (slack-message-put-starred-property text)
+        text))))
 
 (cl-defmethod slack-file-deleted-p ((file slack-file))
   "Return non-nil when FILE has been deleted on Slack."

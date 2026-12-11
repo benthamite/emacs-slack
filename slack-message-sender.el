@@ -26,6 +26,7 @@
 
 (require 'eieio)
 (require 'json)
+(require 'dash)
 (require 'slack-util)
 (require 'slack-room)
 (require 'slack-im)
@@ -48,7 +49,8 @@
 (defconst slack-user-mention-regex "\\(<@\\([A-Za-z0-9]+\\)>\\)")
 (defconst slack-usergroup-mention-regex "\\(<!subteam^\\([A-Za-z0-9]+\\)>\\)")
 (defconst slack-special-mention-regex "\\(<!\\(here\\|channel\\|everyone\\)>\\)")
-(defconst slack-file-upload-complete-url "https://slack.com/api/files.completeUpload")
+(defconst slack-file-upload-complete-url
+  "https://slack.com/api/files.completeUploadExternal")
 
 (defun slack-list-indent-level (leading-space)
   "Given a LEADING-SPACE we count how many indentation levels there are.
@@ -100,17 +102,16 @@ callers do not traverse the internal request object."
         (slack-message-upload-files team
                                     files
                                     :on-error on-error
-                                    :on-success #'(lambda (files) (let ((message-payload (append (apply #'list
-                                                                                                        (cons "channel" (oref room id))
-                                                                                                        (with-temp-buffer
-                                                                                                          (insert message)
-                                                                                                          (slack-create-blocks-from-buffer)))
-                                                                                                 payload)))
-                                                                    (slack-files-upload-complete team
-                                                                                                 files
-                                                                                                 message-payload
-                                                                                                 :on-success on-success
-                                                                                                 :on-error on-error))))
+                                     :on-success #'(lambda (files) (let ((message-payload
+                                                                          (append
+                                                                           (list (cons "channel_id" (oref room id))
+                                                                                 (cons "initial_comment" message))
+                                                                           payload)))
+                                                                     (slack-files-upload-complete team
+                                                                                                  files
+                                                                                                  message-payload
+                                                                                                  :on-success on-success
+                                                                                                  :on-error on-error))))
       (let ((message-payload (append (apply #'list
                                             (cons "type" "message")
                                             (cons "channel" (oref room id))
@@ -184,9 +185,79 @@ TEAM is the team argument."
           (slack-im-names team)
           (slack-channel-names team)))
 
-(defun slack-message-embed-channel ()
+(defvar lui-input-marker)
+(defvar company-backends)
+
+(defcustom slack-message-embed-on-typing t
+  "When non-nil, typing \"@\" or \"#\" in a message opens the mention picker.
+The picker only opens at the start of a word; see
+`slack-message-embed-literal-p'.  Buffers completing mentions with
+`company-slack-backend' keep typing them literally.  Set this to nil
+to always insert the characters literally, including where you bound
+\"@\" or \"#\" to the embed commands yourself.  The picker is still
+available via \\`C-s C-m' and \\`C-s C-c'."
+  :type 'boolean
+  :group 'slack)
+
+(defun slack-message-embed--input-start ()
+  "Return the start of the lui input area, or nil outside lui buffers."
+  (and (markerp lui-input-marker)
+       (marker-position lui-input-marker)))
+
+(defun slack-message-embed--company-p ()
+  "Return non-nil when `company-slack-backend' completes mentions here.
+Typing \"@\" or \"#\" then has to insert the character so that the
+company popup can complete it."
+  (and (bound-and-true-p company-mode)
+       (boundp 'company-backends)
+       (--any (or (eq it 'company-slack-backend)
+                  (and (consp it) (memq 'company-slack-backend it)))
+              company-backends)))
+
+(defun slack-message-embed-literal-p (char arg)
+  "Return non-nil when typing CHAR should insert it instead of embedding.
+That is the case when the command was invoked by typing CHAR itself
+and either a prefix ARG was given, `slack-message-embed-on-typing' is
+nil, `company-slack-backend' is completing mentions, point is in the
+read-only history before the input area, or point directly follows a
+non-whitespace character, e.g. the \"#\" in \"c#\" or the \"@\" in an
+email address.  This keeps \"#\" and \"@\" usable as plain text when
+they are bound to the embed commands."
+  (let ((input-start (slack-message-embed--input-start)))
+    (and (eq last-command-event char)
+         (or arg
+             (not slack-message-embed-on-typing)
+             (slack-message-embed--company-p)
+             (and input-start (< (point) input-start))
+             ;; At the start of the input the char before point belongs
+             ;; to the prompt, which need not end in a space.
+             (and (char-before)
+                  (not (eql (point) input-start))
+                  (not (string-match-p "[[:space:](\"'`]"
+                                       (string (char-before)))))))))
+
+(defun slack-message-embed--pick (char picker)
+  "Run PICKER, inserting CHAR instead if it is quit with \\`C-g'.
+Only when the command was invoked by typing CHAR, so quitting
+\\`C-s C-m' still inserts nothing."
+  (if (eq last-command-event char)
+      (condition-case nil
+          (funcall picker)
+        (quit (insert (string char))))
+    (funcall picker)))
+
+(defun slack-message-embed-channel (&optional arg)
+  "Insert a channel mention chosen from a list.
+When bound to \"#\", insert a literal \"#\" instead with a prefix ARG
+or when point directly follows a non-whitespace character, and when
+the list is quit with \\`C-g'."
+  (interactive "P")
+  (if (slack-message-embed-literal-p ?# arg)
+      (insert "#")
+    (slack-message-embed--pick ?# #'slack-message--embed-channel)))
+
+(defun slack-message--embed-channel ()
   "Prompt for a channel of the current team and insert a channel mention."
-  (interactive)
   (slack-if-let* ((buf slack-current-buffer)
                   (team (slack-buffer-team buf)))
       (slack-select-from-list
@@ -218,9 +289,18 @@ TEAM is the team argument."
                                          display
                                          (format "<!%s>" keyword))))
 
-(defun slack-message-embed-mention ()
+(defun slack-message-embed-mention (&optional arg)
+  "Insert a user, user group or keyword mention chosen from a list.
+When bound to \"@\", insert a literal \"@\" instead with a prefix ARG
+or when point directly follows a non-whitespace character, and when
+the list is quit with \\`C-g'."
+  (interactive "P")
+  (if (slack-message-embed-literal-p ?@ arg)
+      (insert "@")
+    (slack-message-embed--pick ?@ #'slack-message--embed-mention)))
+
+(defun slack-message--embed-mention ()
   "Prompt for a user, usergroup, or broadcast keyword and insert its mention."
-  (interactive)
   (slack-if-let* ((buf slack-current-buffer)
                   (team (slack-buffer-team buf)))
       (let* ((keyworkds (list (list "here" :name "here" :type 'keyword)
@@ -377,12 +457,19 @@ independently encoded segments without duplicating the span text."
                                  (string= "*" list-sign))
                              "bullet"
                            "ordered"))
-             (list-indent (slack-list-indent-level (match-string 1))))
+             (list-indent (slack-list-indent-level (match-string 1)))
+             ;; Nested content between ordered items splits them into
+             ;; separate rich_text_list blocks; Slack continues their
+             ;; numbering through the "offset" attribute, so remember
+             ;; which number the user typed.
+             (list-offset (and (string= list-style "ordered")
+                               (1- (string-to-number list-sign)))))
         (slack-put-section-block-props (match-beginning 0)
                                        (match-end 0)
                                        (list :section-type 'list
                                              :style list-style
                                              :indent list-indent
+                                             :list-offset list-offset
                                              :element-beg (match-beginning 4)
                                              :element-end (match-end 4)))))))
 
@@ -522,6 +609,7 @@ alone instead of being sent as bogus emoji elements."
                          (blockquote-ranges nil)
                          (list-style nil)
                          (list-indent nil)
+                         (list-offset nil)
                          (list-ranges nil))
                     (cl-labels ((commit-block (type block-elements &rest props)
                                   (when (< 0 (length block-elements))
@@ -549,16 +637,23 @@ alone instead of being sent as bogus emoji elements."
                                                        blockquote-ranges))
                                     (setq blockquote-ranges nil)))
                                 (commit-list-block ()
-                                  (when (commit-block "rich_text_list"
-                                                      (cl-mapcan #'(lambda (range)
-                                                                     (create-section-elements-from-ranges
-                                                                      (list range)))
-                                                                 (reverse list-ranges))
-                                                      (cons "style" list-style)
-                                                      (cons "indent" list-indent))
-                                    (setq list-ranges nil)
-                                    (setq list-style nil)
-                                    (setq list-indent nil))))
+                                  (when (< 0 (length list-ranges))
+                                    (let ((e (list (cons "type" "rich_text_list")
+                                                   (cons "elements"
+                                                         (cl-mapcan #'(lambda (range)
+                                                                        (create-section-elements-from-ranges
+                                                                         (list range)))
+                                                                    (reverse list-ranges)))
+                                                   (cons "style" list-style)
+                                                   (cons "indent" list-indent))))
+                                      (when (and (string= list-style "ordered")
+                                                 (< 0 list-offset))
+                                        (push (cons "offset" list-offset) e))
+                                      (push e elements)
+                                      (setq list-ranges nil)
+                                      (setq list-style nil)
+                                      (setq list-indent nil)
+                                      (setq list-offset nil)))))
                       (while (and cur-point (< cur-point end))
                         (let* ((block-props (get-text-property cur-point 'slack-section-block-props))
                                (section-type (and block-props (plist-get block-props :section-type)))
@@ -597,7 +692,10 @@ alone instead of being sent as bogus emoji elements."
                                                 (plist-get block-props :element-end))
                                           list-ranges)
                                     (setq list-style (plist-get block-props :style))
-                                    (setq list-indent (plist-get block-props :indent)))
+                                    (setq list-indent (plist-get block-props :indent))
+                                    (when (= 1 (length list-ranges))
+                                      (setq list-offset (or (plist-get block-props :list-offset)
+                                                            0))))
                                   ;; Skip newline
                                   (setq end (1+ end)))
                             (t (progn
@@ -725,11 +823,20 @@ failure."
       slack-file-upload-complete-url
       team
       :type "POST"
-      :data (json-encode (append (list (cons "files" (mapcar #'(lambda (file)
-                                                                 (list (cons "id" (oref file id))
-                                                                       (cons "title" (oref file filename))))
-                                                             files)))
-                                 message-payload))
+      :data (json-encode
+             (append
+              (list (cons "files"
+                          (mapcar (lambda (file)
+                                    (list (cons "id" (oref file id))
+                                          (cons "title" (oref file filename))))
+                                  files)))
+              (when-let ((channel (cdr (assoc "channel_id" message-payload))))
+                (list (cons "channel_id" channel)))
+              (when-let ((comment (cdr (assoc "initial_comment" message-payload))))
+                (unless (slack-string-blankp comment)
+                  (list (cons "initial_comment" comment))))
+              (when-let ((thread-ts (cdr (assoc "thread_ts" message-payload))))
+                (list (cons "thread_ts" thread-ts)))))
       :headers (list (cons "Content-Type" "application/json;charset=utf-8"))
       :success #'on-complete))))
 

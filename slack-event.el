@@ -67,7 +67,7 @@ MESSAGE is the message argument."
 (defclass slack-room-event-processable () () :abstract t)
 (cl-defmethod slack-event-find-room ((_this slack-room-event-processable) _team)
   "Return the room referenced by the room event processable event from TEAM, or nil.")
-(cl-defmethod slack-event-save-room ((_this slack-room-event-processable) _room _team _cb)
+(cl-defmethod slack-event-save-room ((_this slack-room-event-processable) _room _team &optional _cb)
   "Persist any rooms mentioned by the room event processable event into TEAM.")
 (cl-defmethod slack-event-update ((this slack-room-event-processable) team)
   "Apply THIS room event processable event to TEAM's in-memory state."

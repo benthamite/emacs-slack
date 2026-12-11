@@ -33,6 +33,10 @@
 (require 'slack-unescape)
 (require 'slack-message-faces)
 (require 'slack-defcustoms)
+(require 'slack-vip)
+
+(declare-function slack-conversations-replies "slack-conversations")
+(declare-function slack-conversations-history "slack-conversations")
 
 (defvar slack-current-buffer)
 
@@ -286,8 +290,11 @@ TEAM is the team argument."
 (cl-defmethod slack-message-subscribed-thread-message-p ((this slack-message) room)
   "Return non-nil when THIS message belongs to a subscribed thread in ROOM."
   (and (slack-thread-message-p this)
-       (slack-if-let* ((parent (slack-room-find-message room (slack-thread-ts this))))
-           (oref parent subscribed))))
+       (let ((thread-ts (slack-thread-ts this)))
+         (or (slack-room-subscribed-thread-p room thread-ts)
+             ;; older rooms may still only carry the flag on the root
+             (slack-if-let* ((parent (slack-room-find-message room thread-ts)))
+                 (oref parent subscribed))))))
 
 (cl-defmethod slack-message-profile-image ((_this slack-message) _team)
   "Return the avatar image associated with the message."
@@ -300,6 +307,7 @@ TEAM is the team argument."
   "Return the display header string for THIS message in TEAM."
   (let* ((name (slack-message-sender-name this team))
          (user-id (slack-message-sender-id this))
+         (name (slack-user-vip-propertize-name name user-id team))
          (status (slack-message-user-status this team))
          (edited-at (slack-format-ts (slack-message-edited-at this)))
          (deleted-at (slack-format-ts (oref this deleted-at))))
@@ -400,11 +408,77 @@ not in the room cache."
                              (append (oref message replies) replies)
                              :test #'string=))))))
 
+(defun slack-message-get-or-fetch-async (ts room-id team &optional thread-ts after-success)
+  "Get message for TS in ROOM-ID of TEAM, fetching asynchronously if needed.
+If the message is already cached locally, call AFTER-SUCCESS immediately
+with it.  Otherwise dispatch a non-blocking `conversations.history' (or
+`conversations.replies' for thread replies) and call AFTER-SUCCESS with
+the fetched message (or nil if nothing came back) when it arrives.
+THREAD-TS anchors a thread reply fetch (defaults to TS).  This never
+blocks Emacs: when the message is not cached, the API call runs in the
+background and AFTER-SUCCESS runs on completion.
+
+A message that only exists as a thread reply is not visible in channel
+history: the history call then answers with the nearest older message
+instead.  When that happens, a second fetch is anchored at TS with
+`conversations.replies', which accepts any timestamp of a thread, not
+just the root's."
+  (let* ((thread-ts (or thread-ts ts))
+         (room (slack-room-find room-id team))
+         (message (and room
+                       (condition-case err
+                           (slack-room-find-message room ts)
+                         (error
+                          (message "error in: %s" (error-message-string err))
+                          nil))))
+         (thread-ts-second-half (nth 1 (s-split "\\." thread-ts))))
+    (if message
+        (when (functionp after-success)
+          (funcall after-success message))
+      (if (not room)
+          (when (functionp after-success)
+            (funcall after-success nil))
+        (cl-labels
+            ((deliver (msg)
+               (when msg
+                 (slack-room-push-message room msg team))
+               (when (functionp after-success)
+                 (funcall after-success msg)))
+             (on-thread-messages (messages &rest _)
+               ;; `conversations.replies' answers with the whole thread
+               ;; when anchored at a root, so pick the requested message.
+               (deliver (-find (lambda (m) (string= (slack-ts m) ts))
+                               messages)))
+             (on-messages (messages &rest _)
+               (let ((msg (and (consp messages) (nth 0 messages))))
+                 (if (and msg (not (string= (slack-ts msg) ts)))
+                     ;; TS is not visible in channel history, so it most
+                     ;; likely belongs to a thread reply: anchor a second
+                     ;; fetch at TS itself.
+                     (slack-conversations-replies room ts team
+                                                  :after-success
+                                                  #'on-thread-messages)
+                   (deliver msg)))))
+          (if (and thread-ts-second-half
+                   (not (string-equal ts thread-ts)))
+              ;; When TS belongs to a thread reply, fetch via replies
+              ;; using THREAD-TS (parent) to anchor.
+              (slack-conversations-replies room ts team
+                                           :inclusive "true"
+                                           :limit "1"
+                                           :after-success #'on-thread-messages)
+            ;; Otherwise fetch from channel history at TS.
+            (slack-conversations-history room team
+                                         :latest ts
+                                         :inclusive "true"
+                                         :limit "1"
+                                         :after-success #'on-messages)))))))
+
 (defun slack-message-get-or-fetch (ts room-id team &optional thread-ts)
   "Get a message given a TS a ROOM-ID and TEAM, optionally a THREAD-TS.
 Be aware: this is a blocking call because we need to call the api to fetch the
 message. Given only the ts, we have to guess if it is in a thread
-or not."
+or not.  Prefer `slack-message-get-or-fetch-async', which never blocks."
   (let* ((thread-ts (or thread-ts ts))
          (room (slack-room-find room-id team))
          (message (condition-case err

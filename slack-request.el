@@ -29,6 +29,8 @@
 (require 'json)
 (require 'mm-util)
 (require 'request)
+(require 'url)
+(require 'url-cookie)
 (require 'slack-util)
 (require 'slack-log)
 (require 'slack-defcustoms)
@@ -106,13 +108,28 @@ token for endpoints recorded in `slack-token-preference'."
        (string= "xoxc" (substring token 0 4))))
 
 (defun slack-url-cookie-store (team)
-  "Store required cookies for websocket connection for given TEAM.
-Do nothing when TEAM has no cookie: only xoxc tokens need one, and
-teams registered with xoxp/xoxb tokens leave the slot nil."
-  (when (slack-team-cookie team)
-    (url-cookie-store "d" (slack-team-d-cookie team) nil ".slack.com" "/" t)
-    (url-cookie-store "d-s" (slack-team-d-s-cookie team) nil ".slack.com" "/" t)
-    (url-cookie-store "lc" (slack-team-lc-cookie team) nil ".slack.com" "/" t)))
+  "Store the cookies of TEAM's registered cookie string.
+The first segment is the d cookie; any further name=value segments
+are stored under their own names, so a dbd (or an organization
+specific d-s or lc) registered alongside the d value is also sent
+on the websocket handshake."
+  (-when-let (cookie (slack-team-cookie team))
+    (let ((segments (--map (s-trim it) (s-split ";" cookie))))
+      (url-cookie-store "d" (car segments) nil ".slack.com" "/" t)
+      (dolist (segment (cdr segments))
+        (when (string-match "\\`\\([^=]+\\)=\\(.*\\)\\'" segment)
+          (url-cookie-store (match-string 1 segment)
+                            (match-string 2 segment)
+                            nil ".slack.com" "/" t))))))
+
+(defun slack-request-cookie-header (team)
+  "Return the Cookie header for TEAM, or nil when it has no cookie.
+The registered cookie string is passed through verbatim, prefixed
+with d=: its first segment is the d cookie value, and any further
+name=value segments (e.g. dbd) are sent as they are."
+  (let ((cookie (slack-team-cookie team)))
+    (when cookie
+      (format "d=%s" cookie))))
 
 (defun slack-parse ()
   "Parse the JSON response body in the current buffer into a plist."
@@ -303,6 +320,12 @@ request's own success and error handlers run."
                        (slack-request-retry-request req retry-after-sec)
                        (slack-request-log-retry req retry-after-sec))
                    (slack-request-log-failed req error-thrown symbol-status data)
+                   ;; a plain HTTP 403 is Slack's gateway rejecting the
+                   ;; session, not a normal API error: the d/dbd cookies
+                   ;; have likely expired and only a fresh interactive
+                   ;; login can mint them again
+                   (when (equal error-thrown '(error http 403))
+                     (message "Slack rejected the request with 403: your session cookies (d, dbd) have likely expired, run M-x slack-refresh-token"))
                    (if (slack-request-retry-failed-request-p req error-thrown symbol-status)
                        (progn
                          (slack-request-log-failed-retry req error-thrown symbol-status data)
@@ -333,7 +356,8 @@ request's own success and error handlers run."
                      (list (cons "Authorization"
                                  (format "Bearer %s" token))))
                    (when (slack-need-cookie-p token)
-                     (list (cons "Cookie" (format "d=%s; " (slack-team-cookie team)))))
+                     (--when-let (slack-request-cookie-header team)
+                       (list (cons "Cookie" it))))
                    headers)
                   :parser parser
                   :success #'-on-success

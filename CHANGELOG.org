@@ -1,0 +1,442 @@
+#+TITLE: Changelog
+#+OPTIONS: ^:nil
+
+All notable changes to this project will be documented in this file.
+
+* 0.0.5 (unreleased)
+
+** Added
+
+- ~slack-refresh-token~ now extracts the token and cookies from a locally
+  installed, signed-in Slack desktop app or Chrome store instead of only
+  showing manual instructions.  The new ~slack-auth-extract~ module reads
+  the Chromium LevelDB token stores and decrypts the cookie database with
+  the system keychain secret (macOS Keychain, Linux =secret-tool= or
+  =kwallet-cli=), validates every candidate against =auth.test=, and
+  applies the result to the team before reconnecting.  The manual
+  instructions remain as the fallback.
+- The new ~slack-refresh-token-credentials-function~ defcustom is called
+  with the extracted credentials plist (:source, :token,
+  :enterprise-token, :cookie) so you can persist them for the next
+  session, for example into auth-source.
+- ~slack-auth-extract~ also reads the =d-s= and =lc= cookies of the
+  browser session and registers them alongside =d= and =dbd=.  A
+  websocket connection established with a Chrome session's credentials
+  only delivers events with those cookies on the handshake, so
+  messages would not arrive in room buffers without them.
+- On Linux, snap installations are found as well: =chromium= under
+  =~/snap/chromium/common/chromium= and the Slack desktop app under
+  =~/snap/slack=, in addition to the =~/.config= locations.
+
+** Changed
+
+- The registered cookie for =xoxc= teams is just the =d= cookie value.
+  The =d-s= and =lc= cookies are no longer required, and extra
+  =name=value= segments in a registered cookie (such as =dbd= for a
+  device-bound Chrome session, or an organization specific =d-s= or
+  =lc=) are passed through in the =Cookie= header and stored for the
+  websocket handshake unchanged.
+
+** Removed
+
+- The runtime =dbd= cookie refresh.  Slack desktop app sessions are not
+  device-bound, so the =d= cookie alone authenticates and there is
+  nothing to refresh; a =dbd= in a registered cookie string is still
+  sent as before.
+
+** Fixed
+
+- Native compilation no longer warns that 25 functions are not known to be defined, such as ~slack-update-modeline~, ~slack-url-copy-file~ and ~s-replace~.  Each file now requires, or declares when a require would load the files in a loop, the functions it calls from other files.  =make compile= compiled all the files in one Emacs, where a file that lacked a require compiled clean whenever a file compiled before it had loaded what it uses.  It now compiles each file in an Emacs of its own, as native compilation does, several at once.
+- =slack-block-rich-text.el= compiled with dynamic binding: its first line read =-- lexical-binding: t; --= instead of =-*- lexical-binding: t; -*-=.
+- A =star_added= or =star_removed= event of a message failed with =wrong-number-of-arguments=: it called ~slack-create-star-item~ as before the move to saved items, with the team and the event's payload.  The event now makes the saved item from the message's channel and timestamp, as =saved.list= gives one, adds it to or removes it from the team's saved items, and shows the message in the saved-for-later buffer, or takes it away.  Events of files change no saved item, since the saved items are messages.
+- RET on an email file in the saved-for-later buffer (~slack-stars-list~) failed with =void-function slack-star-item-file=: the move to saved items removed that function but not its caller.  The file is now found in the saved message, as in a room buffer.
+- Scheduling a message failed with =void-function uuidgen= unless the =uuidgen= package, which emacs-slack does not require, was installed.  The =client_msg_id= of a scheduled message is now a UUID from ~slack-uuid~.
+- ~slack-auth-extract~ aborted a whole source when an optional helper
+  program was not installed: reading the keyring with a missing
+  =kwallet-cli= signaled an error that ~slack-refresh-token~ swallowed,
+  so extraction silently returned nil instead of falling back to the
+  well-known Chromium default password and the next source.  A missing
+  program now just fails that one lookup.
+- Opening the websocket asks for the followed threads once, after every room list is in.  ~slack-conversations-list-update~ lists the rooms one conversation type at a time and ran its callbacks after each type, so a connection asked =subscriptions.thread.getView= four times; the first three answers skipped the threads in rooms not listed yet, and logged an error for each of their replies.  The counts and the users of direct messages were also fetched four times.  A thread in a room the team does not hold, such as an archived channel, now keeps its channel instead of logging an error.  The connection tests stubbed away the room lists, so the subscription refresh never ran in them; they now answer with an empty workspace.
+- A first connection no longer downloads the whole user list, which on a large workspace is dozens of =users.list= pages competing with the room lists for the rate limit.  Only a reconnection refreshes it again, as before the two ways of opening the websocket were merged into ~slack-ws-on-open~.
+- Inviting several users to a channel could not be finished under the
+  default ~completing-read~.  ~slack-conversations-invite~ selected
+  users in a loop and only stopped on a nil selection, which the
+  default completion UI cannot produce (an unmatched or empty input is
+  rejected and =C-g= aborts the whole command), so the escape only
+  worked under completion UIs such as ivy or helm whose =C-g= returns
+  nil.  The loop now uses ~slack-select-multiple~, the same
+  repeated-selection mechanism as group DMs, usergroup updates and
+  file sharing: pick users one after another and press =RET= on the
+  empty prompt to send the invite with everyone selected so far.
+- Redrawing a visible message buffer no longer moves point to the
+  beginning of the buffer.  ~slack-buffer-redraw~ deletes the drawn
+  history and renders it again, which dragged point to =point-min=;
+  background redraws (a lazy user fetch completing while you scroll,
+  for instance) made the cursor jump to the top.  It now restores the
+  message under the cursor, or the cursor's position relative to the
+  prompt when it was in the input area.
+- Reaction tooltips work again in room buffers.  Hovering a reaction
+  signaled =wrong-number-of-arguments= on every hover, because
+  ~slack-buffer-reaction-help-text~ called ~slack-reaction-help-text~
+  without the callback argument it requires, so no tooltip ever showed
+  who reacted.
+- Profile-image fallbacks now honor the requested avatar size when SVG support
+  is unavailable, instead of rendering the original full-size image.
+- Mentions are detected using the rendered full display name and raw Slack user
+  ID, so notifications work when full-and-display-names are enabled.
+
+- The Yes/No buttons of container approval cards did nothing when
+  pressed: `slack-message-find-block' only searched the message's
+  top-level blocks, and the card's actions block is nested inside the
+  container, so the button lookup failed silently (nested blocks are
+  now found).  Also, their actions are dispatched to Slack's agent
+  service (=BSLACKBOT=) like the web client does, not to the message
+  sender's bot id, and block buttons react to =mouse-1= as well as
+  =RET=.
+- Subteam (usergroup) mentions are readable in captured org alerts:
+  ~slack-org-alert~ replaces the raw =<subteam^ID>= (and
+  =<!subteam^ID|@name>=) forms with the usergroup's =@handle=, looked
+  up in the team's usergroup list; mentions the team cannot resolve
+  stay untouched.
+- The emoji picker (`slack-add-reaction`, `slack-emoji-dwim`,
+  `slack-insert-emoji`) listed no candidates.  It only accepts an emoji
+  found in `slack-emoji-master' (unicode short names) or the team's
+  `emoji-master' (workspace names), and both tables were empty:
+  `slack-emoji-fetch-master-data' filled the first through a =:success=
+  callback, which `slack-request' silently drops for =:sync= requests,
+  so it never ran (the response is now read directly from the sync
+  request); and a team re-registered with fresh credentials got a new
+  team object while the batched download was still filling the old one's
+  table (now rebuilt from what emojify already knows when it is found
+  empty).
+
+- Room events from the websocket apply again: read markers
+  (=channel_marked=, =group_marked=, =im_marked=), channels created,
+  renamed, archived, unarchived or deleted, and members joining or
+  leaving.  Their ~slack-event-save-room~ methods take a callback
+  argument, which the synchronous ~slack-event-update~ did not pass, so
+  each such event failed with =wrong-number-of-arguments= and unread
+  counts and channel names went stale.
+- Numbered lists render as "1." again for every item instead of
+  continuing "1., 2., ...".  When nested content (say a sub-bullet list)
+  interrupts an ordered list, Slack serializes the items after it as a
+  separate =rich_text_list= whose =offset= attribute carries the
+  numbering; emacs-slack ignored that attribute and numbered each list
+  from one.  Rendering and mrkdwn conversion now start the counter at
+  the offset, and messages you write with numbered bullets emit the
+  same offset (taken from the number you typed), so the recipients see
+  "2." where you typed "2.".
+- ~slack-open-url~ opens links it used to refuse.  A link naming a room
+  rather than a message (no =/p<timestamp>= part) now opens the room;
+  ~slack-permalink-to-info~ parses it with a nil =:ts= and returns nil
+  for anything that is not a Slack link, instead of reading whatever the
+  previous match left behind.  An enterprise grid link, whose host is
+  =<organization>.enterprise.slack.com=, no longer fails the workspace
+  lookup: ~slack-permalink-team~ falls back to the team that knows the
+  room, then to the only registered team, and asks only when it has to.
+  A room emacs-slack has not loaded, an archived channel for instance,
+  is fetched with conversations.info (~slack-room-find-or-fetch~) rather
+  than reported as not found.  Clicking a channel link in a message now
+  opens it in emacs-slack too.  ~slack-org-link.el~ shares the one
+  parser instead of keeping a second, stricter regexp.
+- Message links and buttons whose URL is a Slack permalink (mrkdwn and
+  rich-text links, Block Kit buttons, legacy attachment buttons, e.g. the
+  ~Request~ link some bots post) open in emacs-slack instead of the system
+  browser.  Their URLs are now handed to ~slack-open-url-or-browse-url~,
+  which sends ~*.slack.com/archives/...~ permalinks to ~slack-open-url~
+  and leaves every other URL, and permalinks of teams not registered in
+  emacs-slack, to ~browse-url~.
+- The test suite is green again: the sync-suggestion tests had failed ever
+  since the feature landed because they assumed the feature enabled while
+  ~slack-thread-suggest-sync~ defaults to nil, and checked a threshold
+  boundary of 20 while ~slack-thread-suggest-sync-threshold~ is 10.  They
+  now enable the feature explicitly and check the actual boundary.
+- Replies in a followed thread were only reported when the thread root
+  happened to be loaded.  Subscription state lived on the root message,
+  so a =thread_subscribed= event that arrived before its root (or while
+  the root was outside the loaded history, which is the normal case on
+  startup, since a room holds no messages until a buffer or a thread is
+  opened) was dropped, and the replies that followed stayed silent.  It
+  now lives on the room, which does not need the message.
+- ~slack-buffer-function~ and ~slack-completing-read-function~ now carry
+  their intended defaults (~switch-to-buffer~, ~completing-read~).  They
+  were bare ~defvar~ declarations, which byte-compile to nothing: loading
+  the compiled modules left both variables void at runtime, and
+  let-binding them from a lexically-bound file did not reach the code
+  using them (surfaced by the test suite's new ~lexical-binding~ cookie).
+
+** Added
+
+- Container layout blocks render: the AI agent approval cards (a
+  "Send message"-style title over a section with the details and a
+  nested actions block with Yes/No buttons) showed up as
+  "Implement ~slack-block-to-string' for ..." placeholders.  The
+  container renders its title with ~slack-container-block-title-face~,
+  an optional header divider, and its child blocks; the nested buttons
+  stay clickable (~slack-block-find-action~ searches the children), and
+  the block converts to mrkdwn for exports and yank.
+- ~slack-channel-select-archived~ lists a team's archived channels and
+  opens the selected one.  Archived channels count as hidden rooms, so
+  the regular selection leaves them out, and they are not part of the
+  room list emacs-slack keeps (see ~slack-exclude-archived-channels~):
+  the command fetches them first, with
+  ~slack-channel-list-update-archived~, and they stay available for the
+  session afterwards.  ~slack-conversations-list~ takes an
+  =include-archived= argument for this, applied to every page of the
+  listing.
+- Starred (saved for later) messages are highlighted in message, thread
+  and search buffers with the new ~slack-starred-message-face~, a pale
+  amber wash (light and dark variants) applied on top of the existing
+  per-message faces, so saved messages stand out while scrolling.  The
+  saved for later buffer itself does not highlight, since every message
+  there is saved; ~slack-highlight-starred-messages~ turns the highlight
+  off everywhere.  The state comes from the team's saved for later list,
+  now fetched when a team connects: ~conversations.history~ stopped
+  carrying ~is_starred~ when saved items replaced stars, so the message
+  payload alone cannot tell whether a message was saved.
+- The stars buffer binds =g= to ~slack-stars-refresh-buffer~ in addition
+  to =G=.
+- ~slack-emoji-dwim~ runs the emoji command the cursor asks for: on a
+  message it adds the selected emoji as a reaction
+  (~slack-message-add-reaction~), while typing it inserts it at point
+  (~slack-insert-emoji~), in the input area as well as in a compose or
+  edit buffer.  One key can take the place of the two commands, which
+  stay available on their own.
+- Previews fold in channel and thread buffers: =TAB=
+  (~slack-message-toggle-preview-fold~) hides the attachments and file
+  previews of the message at point behind a one-line hint, so a long
+  unfurl no longer pushes the rest of the thread off the screen.
+  ~slack-message-fold-previews-by-default~ (default nil) folds the
+  previews of newly rendered messages automatically.
+- Followed threads are tracked on the room, and refreshed when the
+  websocket opens.  ~slack-ws-on-open~ asks
+  =subscriptions.thread.getView= for the threads the team follows and
+  records them in the room's ~subscribed-thread-tss~ slot, so a thread
+  followed in another client, or before Emacs started, notifies again
+  after a restart; the answer replaces the local state only when it is
+  complete (~has_more~ nil), because a page that is treated as the
+  whole truth would silently unfollow everything past the first one.
+- ~slack-auto-follow-thread-p~ (default t, in ~slack-defcustoms.el~)
+  follows the threads you take part in.  Replying in a thread
+  subscribes to it, as Slack's own clients do, and so does a thread
+  root you post from anywhere, which the websocket reports like any
+  other message.
+
+** Changed
+
+- Showing who reacted no longer fires network requests.
+  ~slack-reaction-help-text~ used to look the reaction's users up one
+  by one through ~slack-user--find~, whose cache misses each trigger a
+  =users.info= request whose completion redraws every visible buffer
+  (that redraw storm also made the cursor jump while scrolling).
+  Reaction help text is now built from the team user cache only; when
+  some users are not loaded yet, it says so and suggests waiting a few
+  seconds — other lookups fill the cache as they complete — or running
+  ~slack-user-list-update~ to load the workspace users.  The unused
+  ~slack-reaction-fetch-users~ method is gone.
+- Typing =@= or =#= in a room, thread or edit buffer opens the mention
+  picker by default; users no longer need to bind the keys themselves.
+  The picker only opens at the start of a word: inside a word (=c#=, an
+  email address), with =C-u=, or in the read-only history the character
+  is inserted, and quitting the picker with =C-g= keeps it.  Buffers
+  completing mentions with ~company-slack-backend~ keep typing them
+  literally.  The new ~slack-message-embed-on-typing~ turns the picker
+  off for typed =@= and =#= altogether.
+- Slash commands work in thread buffers the same way they do in
+  channel buffers.  Only =/giphy= was special-cased in threads and
+  every other command was posted as literal message text; the shared
+  input function now runs any registered command, asking the buffer
+  for its thread context through the new ~slack-buffer-thread-ts~
+  method so responses land in the thread.  An unknown command errors
+  ("Unknown slash command") instead of being sent as a reply.  This
+  also removes the require cycle between =slack-slash-commands.el=
+  and =slack-thread-message-buffer.el= that broke byte-compilation.
+
+- Starring or unstarring a message now logs the outcome at info level
+  (~Successfully starred message.~ / ~Successfully unstarred message.~)
+  once the API confirms it, so the change is not silent: the message's
+  saved state is also updated locally and its buffers redrawn right away
+  (the star RTM events this used to rely on are legacy).  Removing a star
+  from the stars buffer deletes its line as soon as the removal is
+  confirmed instead of waiting for the next refresh.
+- ~slack-block.el~ split into per-concern modules: ~slack-block-util.el~,
+  ~slack-block-composition.el~, ~slack-block-element.el~,
+  ~slack-block-rich-text-element.el~, ~slack-block-rich-text.el~,
+  ~slack-block-layout.el~, ~slack-block-plan.el~, ~slack-block-table.el~,
+  ~slack-block-timeline.el~, and ~slack-block-video.el~.  ~slack-block.el~
+  remains the umbrella entry point and still provides ~slack-block~, so
+  =(require 'slack-block)= keeps working unchanged.
+
+* 0.0.4 (unreleased)
+
+** Fixed
+
+- Timestamps like ~17:00:00~ render as plain text again.  Workspaces with
+  numerically named emoji (~:00:~, ~:100:~, ~:404:~, ...) made emojify
+  substitute the ~:00:' embedded in every timestamp, duration and version
+  number once the workspace emoji list was synced into
+  ~emojify-user-emojis~.  emojify is now advised (in slack buffers only) to
+  substitute a shortcode only when it stands on its own, the same rule the
+  Slack app applies; see ~slack-emoji-shortcode-standalone-p~.
+- Saved-for-later items that only exist as thread replies now resolve: the
+  channel history call cannot see them and used to answer with the nearest
+  older message, leaving the ~(loading message...)~ placeholder behind (and,
+  before the async conversion, silently rendering the wrong message).
+  ~slack-message-get-or-fetch-async~ now detects the timestamp mismatch and
+  anchors a second ~conversations.replies~ call at the requested timestamp,
+  which Slack resolves to the reply itself.  A fetch that finds nothing
+  replaces the placeholder with the shared
+  ~slack-unavailable-message-string~ notice instead of waiting forever.
+
+** Changed
+
+- The saved-for-later (stars) buffer is fully non-blocking: saved messages
+  render as placeholders that are filled in as the fetches complete.  The
+  placeholder text is the shared ~slack-loading-message-string~ defcustom,
+  now also used by the activity feed.  The blocking
+  ~slack-message-get-or-fetch~ has been removed; use
+  ~slack-message-get-or-fetch-async~ instead.
+- ~slack-search-query-params~, ~slack-search-from-messages~ and
+  ~slack-search-from-files~ now accept optional =team=, =sort= and
+  =sort-dir= arguments (in addition to =query=); nil values still fall
+  back to the interactive prompts.  This lets callers bind static
+  searches to keys without going through the minibuffer.
+
+** Added
+
+- Sync suggestion in thread buffers (~slack-thread-suggest-sync~, off by
+  default): when a thread is longer than
+  ~slack-thread-suggest-sync-threshold~ messages (default 10) and the most
+  recent ones alternate between two or three people, the buffer shows a
+  one-time hint that a quick sync might resolve things faster.
+- VIP / priority user support: golden =[VIP]= badge, add/remove commands
+  (~slack-vip-add~ / ~slack-vip-remove~), filtering in message headers,
+  @mentions, Block Kit, and profile buffers
+- Activity feed views: filter by all, unreads, VIP, VIP unreads, threads,
+  threads unreads, mentions unreads, and starred (~slack-activity-feed-show~,
+  ~slack-activity-feed-switch-view~ bound to =v=)
+- Non-blocking activity feed: lazy async message body population with
+  ~(loading message...)~ placeholders replaced on fetch completion
+- Group / MPIM creation from an IM buffer: pre-populate with current DM users
+  and add more (~slack-group-mpim-open-from-current~)
+- Draft-then-send file upload flow: attach files to the draft with =C-c C-f=
+  (~slack-file-attach~), review with ~slack-file-attach-list~, clear with
+  ~slack-file-attach-clear~; files upload on send, mirroring the Slack app
+- Visual overlay showing queued files with clickable remove buttons above the
+  prompt
+- ~yank-media~ handler for clipboard images (Emacs 29+): pasted images are
+  queued to the draft automatically
+- ~text/uri-list~ handler for file-manager copies: image files copied from a
+  file manager are queued to the draft via ~yank-media~
+- Drag-and-drop queues files to the draft instead of uploading immediately
+- Gap markers in channel buffers to load older messages bidirectionally
+  (~slack-buffer-fill-gap~)
+- Export capabilities for Slack buffers (~slack-export~)
+- Block Kit support: layout header, plan, table, timeline, citation, video,
+  canvas, message_mention, attachment_mention, and rich-text blocks
+- Saved for later / starred messages support with actions in the star buffer
+- Scheduled messages management
+- Remind for later support (~slack-reminder.el~ cleanup)
+- User status reset and expiration
+- Usergroup users list and update
+- Muted channels parsing (~users.prefs.get~)
+- Snippet preview in file upload
+- Rounded corners for images using SVG clip-path
+- Opening original images by clicking on image preview
+- Kill URLs hidden behind a button with =w= key
+- Fetch users not loaded at startup
+- Active status / presence icon on user selection when mentioning
+- Option to ignore Slack previews
+- File download location prompt, streamlined UX, and error surfacing
+- Curl options for request.el (~slack-request-curl-options~)
+- Activity feed debugging facility
+- Default team on ~slack-start~
+- Pagination and resilience for activity feed
+- Present-in active icon
+- Non-blocking full image opening: ~slack-image-open-at-point~ downloads the
+  file asynchronously (showing "Downloading image ..." while it transfers) and
+  opens it only when the download completes
+- Option to open images in the system default image viewer:
+  ~slack-image-open-externally~ opens with ~xdg-open~ / ~open~ / ~cmd start~
+  instead of an Emacs buffer; a prefix argument (=C-u RET= / =C-u mouse-1= on
+  the thumbnail) inverts it per invocation
+- Org links to Slack messages (~slack-org-link.el~): the =emacs-slack:= Org
+  link type now uses Slack permalinks as its address, so following it opens
+  the message in emacs-slack and falls back to the browser when the team or
+  room is not available; ~org-store-link~ works in message, thread, search
+  result and pinned item buffers; export emits real https permalinks; typing
+  a link completes over the connected teams' rooms; the
+  TEAMID[&|]ROOMID[&|]ts:TS format stored by the ol-emacs-slack package is
+  still understood, with the old ~ol/...~ function names kept as obsolete
+  aliases.  Adds a reusable ~slack-team-domain~ helper on ~slack-team.el~
+- Optional alert style capturing message alerts as Org TODO headings
+  (~slack-org-alert.el~): ~slack-org-alert-setup~ registers the style and
+  ~slack-org-alert-file~ enables capture; captured headings carry a permalink
+  link and the ~slack-org-alert-tag~ tag (kept separate from the heading
+  format so customizing it does not break agenda actions); duplicates and
+  alerts without message identity are skipped; ~slack-org-agenda-mark-all-done~
+  marks all tagged agenda entries done
+
+** Changed
+
+- Modeline respects subscribed channels list (red only for subscribed unreads)
+- ~slack-file-upload~, ~slack-file-upload-quick~, and
+  ~slack-clipboard-image-upload~ now queue to the draft instead of uploading
+  immediately and prompting for a message in the minibuffer
+- DnD handler queues to draft in all buffer types
+- File upload migrated from deprecated ~files.upload~ to v2 API
+  (~files.getUploadURLExternal~ + ~files.completeUploadExternal~)
+- Downgrade =emojify= to 1.2.0 and =s.el= to 1.13.0 for MELPA compatibility
+- Default to loading older messages when a message is not in buffer
+- Default to =chrono_reads_and_unreads= mode for activity feed
+- Show only unread by default for activity feed
+- More detailed timestamps in buffer
+- Eieio object creation pattern updated
+- Bullet list indentation simplified
+- Rich-text block parsing more lenient with block-id
+- Better support for channel purpose and topic; channel info easier to check
+- Face for mrkdwn lists
+- Don't use cookie jar (cookie added explicitly for requests)
+- Improved testing facilities
+
+** Fixed
+
+- ~slack-info-to-permalink~ now emits a well-formed query string (a single
+  =?cid=...= when there is no thread, instead of a dangling =&cid=...=), so
+  permalinks open correctly in browsers; also fixed the wrong function name in
+  its error demotion message
+- Network failure recovery
+- Cached cookie deletion at ~slack-start~
+- Go to main room from first message of a thread
+- Star buffer error handling on retrieval
+- URL with text when editing messages
+- Store URLs right before opening websocket
+- Enterprise token preference in activity feed requests
+- =slack-current-team= nil handling in activity feed
+- Channel fallback, thread-ts nil, and open-message for non-threaded items
+- =@nil= display for uncached users in rich text blocks
+- Attachment rendering to include section blocks
+- File downloads saved outside ~slack-file-dir~
+- Original filename casing preserved on download
+- Regression on downloading default emojis
+- Force stop fix
+- Circular dependency
+- Dark-gray color name issue
+- =:is_open= no longer exists on IM conversations
+- Room counts updated after latest read mark is set
+- =slack-file-upload~ works with text files (txt type)
+- Shared message fix
+- Rate limiting for conversation list
+- MPIM count bug
+
+** Obsolete
+
+- ~slack-file-upload~ — use ~slack-file-attach~ instead (same draft-then-send
+  behavior; bound to =C-c C-f=)
+- ~slack-file-upload-quick~ — use ~slack-file-attach~ instead
+- ~slack-clipboard-image-upload~ — use ~yank-media~ or drag-and-drop instead
+
+* 0.0.3 (2024-11-18)
+
+- Bump version

@@ -26,6 +26,8 @@
 (require 'eieio)
 (require 'slack-event)
 (require 'slack-message-buffer)
+(require 'slack-star)
+(require 'slack-stars-buffer)
 
 (declare-function slack-team-mark-saved-item "slack-star" (team item))
 (declare-function slack-team-mark-unsaved
@@ -66,10 +68,12 @@ Optional FILE supplies an already-created `slack-file' for file items."
 
 (cl-defmethod slack-event-update-star-item ((this slack-star-event) team &optional file)
   "Persist the star item for event THIS on TEAM and refresh the stars buffer.
-Optional FILE is forwarded to `slack-event-create-star-item'."
-  (let ((star-item (slack-event-create-star-item this team file)))
-    (slack-event-save-star-item this star-item team)
-    (slack-event-update-star-buffer this star-item team)))
+Optional FILE is forwarded to `slack-event-create-star-item'.  An event
+that yields no star item changes nothing."
+  (slack-if-let* ((star-item (slack-event-create-star-item this team file)))
+      (progn
+        (slack-event-save-star-item this star-item team)
+        (slack-event-update-star-buffer this star-item team))))
 
 (defclass slack-star-added-event (slack-star-event) ())
 
@@ -105,6 +109,17 @@ Optional FILE is forwarded to `slack-event-create-star-item'."
 (defclass slack-message-star-event (slack-star-event) ())
 (defclass slack-message-star-added-event (slack-message-star-event slack-star-added-event) ())
 (defclass slack-message-star-removed-event (slack-message-star-event slack-star-removed-event) ())
+
+(cl-defmethod slack-event-create-star-item ((this slack-message-star-event) _team &optional _file)
+  "Return the saved item of the message THIS event stars or unstars.
+It is made as `saved.list' gives one: its item-id is the message's
+channel, its ts the message's."
+  (let* ((item (plist-get (oref this payload) :item))
+         (channel (plist-get item :channel))
+         (ts (plist-get (plist-get item :message) :ts)))
+    (when (and (stringp channel) (stringp ts))
+      (make-instance 'slack-star-item
+                     :item-id channel :item-type "message" :ts ts))))
 
 (defclass slack-file-star-event (slack-star-event) ())
 (defclass slack-file-star-added-event (slack-file-star-event slack-star-added-event) ())

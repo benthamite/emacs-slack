@@ -31,6 +31,7 @@
 (require 'slack-bot)
 (require 'slack-im)
 (require 'slack-image)
+(require 'slack-vip)
 
 ;; due to circular dependency we declare the symbol, since websocket is a core functionality
 (declare-function slack-team-send-presence-query "slack-websocket")
@@ -76,7 +77,9 @@ USER-ID is the user-id argument."
   (let* ((inhibit-read-only t)
          (team (slack-buffer-team this))
          (user-id (oref this user-id))
-         (user (slack-user-find user-id team))
+         ;; Read the cache directly: `slack-user-find' would start its
+         ;; own background fetch, on top of the one requested below.
+         (user (gethash user-id (oref team users)))
          (bot (and (null user)
                    (string-prefix-p "B" user-id)
                    (slack-find-bot user-id team))))
@@ -112,7 +115,7 @@ USER-ID is the user-id argument."
          (slack-if-let* ((buf (and (buffer-live-p (oref this buf))
                                    (oref this buf))))
              (with-current-buffer buf
-               (if (or (slack-user-find user-id team)
+               (if (or (gethash user-id (oref team users))
                        (slack-find-bot user-id team))
                    (slack-buffer--insert this)
                  ;; Re-rendering would refetch forever; show a
@@ -140,8 +143,14 @@ USER-ID is the user-id argument."
 (defun slack-user--profile-to-string (user team)
   "Return a multi-line string describing the profile of USER on TEAM."
   (let* ((profile (slack-user-profile user))
-         (header (propertize (slack-user-header user team)
-                             'face 'slack-user-profile-header-face))
+         (header (let ((h (copy-sequence
+                           (concat (slack-user-header user team)
+                                   (when (slack-user-vip-p user team)
+                                     (slack-user-vip-label))))))
+                   ;; Merge so the `[VIP]' badge face is not clobbered.
+                   (add-face-text-property 0 (length h)
+                                           'slack-user-profile-header-face nil h)
+                   h))
          (presence (slack-user-property-to-str (slack-user-presence user team)
                                                "Presence"))
          (pronouns (slack-user-property-to-str (plist-get profile :pronouns) "Pronouns"))

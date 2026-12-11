@@ -34,8 +34,13 @@
 (require 'slack-image)
 (require 'map)
 (require 'seq)
+(require 'slack-vip)
 
 (defvar slack-completing-read-function)
+
+(declare-function slack-buffer-redraw "slack-message-buffer")
+(declare-function slack-buffer-buffer "slack-buffer")
+(declare-function slack-display-image "slack-buffer")
 
 (defconst slack-dnd-end-dnd-url "https://slack.com/api/dnd.endDnd")
 (defconst slack-dnd-set-snooze-url "https://slack.com/api/dnd.setSnooze")
@@ -68,12 +73,70 @@
 
 (cl-defmethod slack-user-find ((id string) team)
   "Return the user referenced by the string in TEAM.
-ID is the id argument."
-  (gethash id (oref team users)))
+ID is the id argument.  A user that is not cached yet may be fetched
+in the background (see `slack-user--maybe-fetch')."
+  (or (gethash id (oref team users))
+      (slack-user--maybe-fetch id team)))
 ;; TODO remove this. use `slack-user-find'
 (defun slack-user--find (id team)
-  "Find user by ID from TEAM."
-  (gethash id (oref team users)))
+  "Find user by ID from TEAM.
+If the user is not cached, asynchronously fetch via `users.info' as a
+side-effect so that subsequent lookups (and a re-render of visible
+buffers) will succeed."
+  (or (gethash id (oref team users))
+      (slack-user--maybe-fetch id team)))
+
+(defun slack-user--maybe-fetch (user-id team)
+  "Asynchronously fetch USER-ID from TEAM if not already cached or pending.
+Returns nil (the caller still gets nil from the lookup), but once the
+fetch completes the user is stored in the team cache and visible
+buffers are re-rendered.  Bot IDs (starting with \"B\") are skipped;
+they are handled by `slack-bot-info-request'."
+  (when (and user-id
+             (< 0 (length user-id))
+             (not (string-prefix-p "B" user-id))
+             (let ((token (oref team token)))
+               (and token (stringp token) (< 0 (length token))))
+             (not (gethash user-id (oref team pending-user-fetches))))
+    (puthash user-id t (oref team pending-user-fetches))
+    (slack-user-info-request
+     user-id team
+     :after-success
+     (lambda ()
+       (remhash user-id (oref team pending-user-fetches))
+       ;; Redraw only when the fetch brought the user in: a redraw looks
+       ;; the user up again, so for an id the API cannot resolve it
+       ;; would start the same fetch again, without end.
+       (when (gethash user-id (oref team users))
+         (slack-user--refresh-visible-buffers user-id team)))))
+  nil)
+
+(defun slack-user--refresh-visible-buffers (user-id team)
+  "Re-render visible slack buffers that may display USER-ID in TEAM.
+After a lazy user fetch completes, redraw any visible message buffer
+(so sender names update) and the user-profile buffer for USER-ID (if
+shown)."
+  (cl-labels
+      ((visible-buffers-p (buffer)
+         (when-let* ((buf (slack-buffer-buffer buffer)))
+           (or (get-buffer-window buf)
+               (get-buffer-window buf t))))
+       (redraw-message-buffer (buffer)
+         (slack-buffer-redraw buffer))
+       (redraw-profile-buffer (buffer)
+         (with-current-buffer (slack-buffer-buffer buffer)
+           (let ((inhibit-read-only t))
+             (slack-buffer--insert buffer))
+           (slack-display-image)
+           (goto-char (point-min)))))
+    (when-let* ((ht (oref team slack-user-profile-buffer))
+                (buf (gethash user-id ht)))
+      (when (visible-buffers-p buf)
+        (redraw-profile-buffer buf)))
+    (when (oref team slack-message-buffer)
+      (dolist (buf (hash-table-values (oref team slack-message-buffer)))
+        (when (visible-buffers-p buf)
+          (redraw-message-buffer buf))))))
 
 (defun slack-user-id (user)
   "Get id of USER."
@@ -109,7 +172,7 @@ ID is the id argument."
   (format "%s%s %s"
           (or (slack-user-dnd-status-to-string user team) " ")
           (or (slack-user-presence-to-string user team) " ")
-          (slack-user--name user team)))
+          (slack-user-vip-display-name user team)))
 
 (defun slack-user--status (user)
   "Return USER's status as \"EMOJI TEXT\" or an empty string."
@@ -234,16 +297,17 @@ Optionally expire the message at UNIX-EXPIRE-BY-TIME."
 
 (defun slack-user-local-time (user)
   "Get the USER local time as a AM/PM string.
-Return nil when USER carries no :tz_offset (bots, deleted users).
+Return nil when USER or its :tz_offset is unavailable (bots, deleted
+users, external/Slack-Connect users whose profile lacks timezone data).
 The offset is passed as `format-time-string's ZONE argument, which
 takes seconds east of UTC."
-  (slack-if-let* ((offset (plist-get user :tz_offset)))
+  (slack-if-let* ((offset (and user (plist-get user :tz_offset))))
       (format-time-string "%I:%M %p" nil offset)))
 
 (defun slack-user-timezone (user)
   "Return a human-readable timezone and local-time string for USER.
-Return nil when USER carries no :tz_offset."
-  (slack-if-let* ((offset (plist-get user :tz_offset)))
+Return nil when USER or its :tz_offset is unavailable."
+  (slack-if-let* ((offset (and user (plist-get user :tz_offset))))
       (let ((hours (/ offset (* 60 60))))
         (format "%s, %s (Their time is %s)"
                 (or (plist-get user :tz)
@@ -275,8 +339,11 @@ FILTER."
               users))))
 
 (defun slack-user-hidden-p (user)
-  "Return non-nil when USER has been deleted/deactivated."
-  (not (eq (plist-get user :deleted) :json-false)))
+  "Return non-nil if USER is deleted and should be hidden from lists.
+A user is hidden only when `:deleted' is explicitly true.  Users
+without a `:deleted' field (e.g. external/Slack-Connect users fetched
+via `users.info') are treated as active."
+  (eq t (plist-get user :deleted)))
 
 (defun slack--user-select (team)
   "Prompt to pick a user from TEAM and return the selected user."

@@ -34,13 +34,8 @@ If your token expires, you can use `slack-refresh-token` for a way to refresh in
          ("C-c S G" . slack-conversations-list-update-quick)
          ("C-c S q" . slack-quote-and-reply)
          ("C-c S Q" . slack-quote-and-reply-with-link)
-         (:map slack-mode-map
-               (("@" . slack-message-embed-mention)
-                ("#" . slack-message-embed-channel)))
          (:map slack-thread-message-buffer-mode-map
-               (("C-c '" . slack-message-write-another-buffer)
-                ("@" . slack-message-embed-mention)
-                ("#" . slack-message-embed-channel)))
+               (("C-c '" . slack-message-write-another-buffer)))
          (:map slack-message-buffer-mode-map
                (("C-c '" . slack-message-write-another-buffer)))
          (:map slack-message-compose-buffer-mode-map
@@ -53,7 +48,7 @@ If your token expires, you can use `slack-refresh-token` for a way to refresh in
   (slack-register-team
      :name "clojurians"
      :token "xoxc-sssssssssss-88888888888-hhhhhhhhhhh-jjjjjjjjjj"
-     :cookie "xoxd-sssssssssss-88888888888-hhhhhhhhhhh-jjjjjjjjjj; d-s=888888888888; lc=888888888888"
+     :cookie "xoxd-sssssssssss-88888888888-hhhhhhhhhhh-jjjjjjjjjj"
      :full-and-display-names t
      :default t
      :subscribed-channels nil ;; using slack-extra-subscribed-channels because I can change it dynamically
@@ -66,10 +61,50 @@ If your token expires, you can use `slack-refresh-token` for a way to refresh in
 
 ```
 
+Note: this mode defaults on marking all the messages processed as read. 
+This will affects other clients if the mode is running, for example:
+1. emacs-slack is running
+2. mobile slack is running
+3. message arrives
+4. emacs-slack marks it read
+5. mobile slack never shows it
+
+If you want to see the message as unread in mobile, set this property on the team:
+
+```
+(slack-register-team
+     :name "clojurians"
+     ...
+     :mark-as-read-immediately nil
+     )
+```
+That will make the message read only when cursor hovered on the message.
+
 ## How to get token and cookie
 
-Use the interactive command `slack-refresh-token` because it has the
-most complete instructions to get token and cookies required for emacs-slack to work.
+The easiest way is the interactive command `slack-refresh-token`: it
+extracts the token and the cookies (`d`, `dbd`, `d-s` and `lc`) from a
+locally installed, signed-in Slack desktop app (or Chrome) and applies
+them to your team. It falls back to instructions for manual extraction
+when no local client store is usable. On Linux, both standard
+(`~/.config`) and snap installation locations are searched. The
+extracted `d-s` and `lc` cookies matter for a device-bound Chrome
+session: without them on the websocket handshake the connection
+accepts but room buffers receive no events.
+
+For `xoxc` tokens the registered cookie carries the `d` value, like
+`xoxd-xxxx`. The value is sent as-is in the `Cookie` header prefixed
+with `d=`, so further `name=value` pairs separated by `; ` (for
+example a `dbd` cookie for a device-bound Chrome session) pass
+through unchanged.  If your organization still requires the older
+`d-s` or `lc` cookies, take them the same way and add them as
+`name=value` pairs.
+
+On Linux the extractor reads the safe-storage secret from the keyring
+with `secret-tool` (or `kwallet-cli` on KDE); when no keyring service
+is reachable it falls back to Chromium's well-known default password,
+which only works if the browser was also started without keyring
+access. It additionally needs `sqlite3` and `openssl` on the `PATH`.
 
 For further explanation, see the documentation for the emojme project:
 [(github.com/jackellenberger/emojme)](https://github.com/jackellenberger/emojme#slack-for-web)
@@ -366,9 +401,14 @@ Some terminology in the `slack-` functions:
   - press <kbd>RET</kbd> on a search result's thread-status link ("N replies,
     Last reply ...") to open the associated thread
 - `slack-message-embed-mention`
-  - use to mention to user
+  - use to mention to user; bound to `@` in message, thread and edit buffers
 - `slack-message-embed-channel`
-  - use to mention to channel
+  - use to mention to channel; bound to `#` in message, thread and edit buffers
+  - `@` / `#` open the picker only at the start of a word; inside a word
+    (`c#`, an email address), with `C-u`, or when the list is quit with
+    `C-g` they insert the character. Buffers using `company-slack-backend`
+    keep typing them literally. Set `slack-message-embed-on-typing` to nil
+    to always type them literally.
 - `slack-message-edit`
   - opens an edit buffer for the message at point, including messages shown in
     thread buffers
@@ -402,9 +442,11 @@ Some terminology in the `slack-` functions:
     obsolete loading state
   - if emacs-slack has not loaded the target team or channel, the permalink
     opens in the default browser instead of raising an error
+- `slack-emoji-dwim`
+  - select an emoji and use it where the cursor is: as a reaction to the
+    message at point, or inserted in the text you are typing
 - `slack-file-upload`
-  - uploads a file
-  - the command allows to choose many channels via select loop. In order to finish the loop input an empty string. For helm that's <kbd>C+RET</kbd> or <kbd>M+TET</kbd>. In case of Ivy it's <kbd>C+M+j</kbd>.
+  - attach a file to the current message draft; it uploads when you send
 - File info and file lists
   - opening the file list displays its stable buffer immediately; reopening a
     loaded list refreshes that same buffer while keeping its current contents
@@ -638,6 +680,11 @@ buffer type: `slack-message-buffer-message-keymap`,
 `slack-activity-feed-buffer-message-keymap`. Bind printable keys
 there; reserve the mode maps for modifier combinations. Buffers pick
 the map via the buffer-local variable `slack-buffer-message-keymap`.
+- thread sync suggestion: when a thread exceeds
+  `slack-thread-suggest-sync-threshold` messages (default 20) and the
+  recent ones alternate between two or three people, the thread buffer
+  shows a one-time hint that a quick sync might resolve things faster;
+  turn it off with `slack-thread-suggest-sync`
 
 ### Tip
 
@@ -652,11 +699,51 @@ about them).
 
 See [alert](https://github.com/jwiegley/alert).
 
+## Org mode integration
+
+`slack-org-link.el` provides the `emacs-slack:` Org link type, backed by
+Slack permalinks:
+
+```elisp
+(require 'slack-org-link)
+```
+
+- `org-store-link` in a message, thread, search result or pinned item buffer
+  stores an `[[emacs-slack:https://myteam.slack.com/archives/...][...]]` link
+- following the link opens the message in emacs-slack and, when the team or
+  room is not available, falls back to the system browser
+  (`slack-org-open-in-browser-fallback`)
+- exporting to HTML/Markdown emits the permalink as a real `https` link
+- `slack-org-link-at-point` returns the link for the message at point, for
+  use in `org-capture-templates`
+- the `TEAMID|ROOMID|ts:TS` links written by the
+  [ol-emacs-slack](https://github.com/ag91/ol-emacs-slack) package still
+  work; the old `ol/...` function names are kept as obsolete aliases
+
+`slack-org-alert.el` (optional) captures message alerts as Org TODO headings
+so you can manage messages from the Org agenda. It is disabled until you
+set the target file:
+
+```elisp
+(require 'slack-org-alert)
+(setq slack-org-alert-file "~/agenda/Slack.org")
+(slack-org-alert-setup)
+(add-to-org-agenda-files "~/agenda/Slack.org")
+```
+
+Duplicate alerts are skipped (one heading per message), and
+`slack-org-agenda-mark-all-done` marks every entry tagged with
+`slack-org-alert-tag` (default `slack`) done in an agenda buffer. See
+`slack-org-alert-heading-format`, `slack-org-alert-tag` and
+`slack-org-alert-file` for customization.
+
 ## Extensions
 
 - [helm-slack](https://github.com/yuya373/helm-slack)
-- [ol-emacs-slack](https://github.com/ag91/ol-emacs-slack) 
-  I use this to add slack messages to my Org Agenda
+- [ol-emacs-slack](https://github.com/ag91/ol-emacs-slack)
+  (superseded: the Org link support now lives here, see
+  "Org mode integration" above)
+
 ## How to debug
 
 Please set `(setq slack-log-level 'debug)` to see useful messages that

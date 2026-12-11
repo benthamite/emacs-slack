@@ -44,7 +44,9 @@
 (require 'slack-modeline)
 (require 'slack-message-notification)
 (require 'slack-channel)
+(require 'slack-emoji)
 (require 'slack-defcustoms)
+(require 'slack-message-fold)
 
 (declare-function slack-ts-saved-p
                   "slack-star" (team ts &optional item-type item-id))
@@ -56,6 +58,12 @@
   (let ((keymap (make-sparse-keymap)))
     (define-key keymap (kbd "RET") #'slack-message-display-room)
     (define-key keymap [mouse-1] #'slack-message-display-room)
+    keymap))
+
+(defvar slack-user-mention-keymap
+  (let ((keymap (make-sparse-keymap)))
+    (define-key keymap (kbd "RET") #'slack-user-display-profile)
+    (define-key keymap [mouse-1] #'slack-user-display-profile)
     keymap))
 
 (defvar slack-open-direct-message-keymap
@@ -70,6 +78,59 @@
         :height 0.8)))
   "Face used to New Message Marker."
   :group 'slack)
+
+;;; Gap markers
+;;
+;; A gap marker is the thing drawn between two blocks of history that are not
+;; next to each other, for instance after jumping to a message from search:
+;;
+;;     msg 3
+;;       v load newer      <- fetches the messages that follow msg 3
+;;       ... messages not loaded ...
+;;       ^ load older      <- fetches the messages that come before msg 7
+;;     msg 7
+;;
+;; Both buttons shrink the same hole, one from each side.  The two timestamps
+;; that describe the hole travel with the marker as the `slack-gap' text
+;; property, so nothing has to be remembered in the buffer object.  See
+;; "Message ranges" in slack-room.el for how holes appear and disappear.
+
+(defcustom slack-message-gap-string "⋯ messages not loaded ⋯"
+  "Shown between two blocks of history that are not next to each other."
+  :type 'string
+  :group 'slack)
+
+(defcustom slack-message-gap-load-newer-string "⌄ load newer"
+  "Button that loads the messages right after the block above the gap."
+  :type 'string
+  :group 'slack)
+
+(defcustom slack-message-gap-load-older-string "⌃ load older"
+  "Button that loads the messages right before the block below the gap."
+  :type 'string
+  :group 'slack)
+
+(defface slack-message-gap-face
+  '((t (:foreground "#586e75" :slant italic :height 0.9)))
+  "Face used for the \"messages not loaded\" line."
+  :group 'slack)
+
+(defface slack-message-gap-button-face
+  '((t (:underline t :weight bold)))
+  "Face used for the load older/newer buttons of a gap."
+  :group 'slack)
+
+(defvar slack-message-gap-load-older-keymap
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'slack-message-gap-load-older)
+    (define-key map [mouse-1] #'slack-message-gap-load-older)
+    map))
+
+(defvar slack-message-gap-load-newer-keymap
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'slack-message-gap-load-newer)
+    (define-key map [mouse-1] #'slack-message-gap-load-newer)
+    map))
 
 (defvar slack-message-buffer-message-keymap
   (let ((map (make-sparse-keymap)))
@@ -95,6 +156,14 @@ Buffer-wide bindings:
   (setq-local slack-buffer-message-keymap slack-message-buffer-message-keymap)
   (cursor-sensor-mode)
   (setq-local lui-max-buffer-size nil))
+
+;; Typing "@" or "#" at the start of a word opens the mention picker;
+;; see `slack-message-embed-on-typing'.
+(define-key slack-message-buffer-mode-map (kbd "@") #'slack-message-embed-mention)
+(define-key slack-message-buffer-mode-map (kbd "#") #'slack-message-embed-channel)
+;; TAB folds or unfolds the previews of the message at point;
+;; see `slack-message-toggle-preview-fold'.
+(define-key slack-message-buffer-mode-map (kbd "TAB") #'slack-message-toggle-preview-fold)
 
 (defclass slack-message-buffer (slack-room-buffer)
   ((oldest :initform nil :type (or null string))
@@ -187,10 +256,16 @@ AFTER-SUCCESS is called after the API call returns successfully."
         (slack-counts-update team)))))
 
 (cl-defmethod slack-buffer-send-message ((this slack-message-buffer) message)
-  "Send MESSAGE from THIS buffer."
-  (slack-message-send-internal message
-                               (slack-buffer-room this)
-                               (slack-buffer-team this)))
+  "Send MESSAGE from THIS buffer.
+Files queued on the draft are sent with it, and the queue is then emptied."
+  (let ((files slack-attached-files))
+    (slack-message-send-internal message
+                                 (slack-buffer-room this)
+                                 (slack-buffer-team this)
+                                 :files files)
+    (when files
+      (setq slack-attached-files nil)
+      (slack-attached-files--refresh-overlay))))
 
 (cl-defmethod slack-buffer-latest-ts ((this slack-message-buffer))
   "Return the timestamp of the newest known message for THIS buffer."
@@ -243,9 +318,82 @@ inserted messages."
                     (slack-buffer-insert this m not-tracked-p prev-message)
                     (setq prev-message m)))
       (when latest-message
-        (slack-buffer-update-lastest this (slack-ts latest-message)))
+        (slack-buffer-update-latest this (slack-ts latest-message)))
       (when oldest-message
         (slack-buffer-update-oldest this oldest-message)))))
+
+(cl-defmethod slack-buffer-insert-message-list ((this slack-message-buffer) messages)
+  "Insert MESSAGES, oldest first, exactly as given.
+Unlike `slack-buffer-insert-messages' nothing is skipped by comparing
+timestamps with what the buffer showed before: the caller says what to draw and
+where, which is what lets one buffer hold several blocks of history.
+The first message never merges into the one drawn above it, since that one may
+belong to a different block, on the other side of a gap."
+  (cl-loop for m in messages
+           with prev = nil
+           with first-p = t
+           do (when (slack-buffer-visible-message-p this m)
+                (slack-buffer-insert this m t prev first-p)
+                (setq prev m
+                      first-p nil)))
+  (slack-if-let* ((oldest (car messages)))
+      (slack-buffer-update-oldest this oldest))
+  (slack-if-let* ((latest (car (last messages))))
+      (slack-buffer-update-latest this (slack-ts latest))))
+
+(cl-defmethod slack-buffer-insert-gap ((_this slack-message-buffer) top bottom)
+  "Draw the marker for the hole between messages TOP and BOTTOM."
+  (let ((lui-time-stamp-position nil)
+        (str (concat
+              (propertize (format "  %s\n" slack-message-gap-load-newer-string)
+                          'face 'slack-message-gap-button-face
+                          'keymap slack-message-gap-load-newer-keymap
+                          'help-echo "RET: load the messages that follow the block above")
+              (propertize (format "  %s\n" slack-message-gap-string)
+                          'face 'slack-message-gap-face)
+              (propertize (format "  %s\n" slack-message-gap-load-older-string)
+                          'face 'slack-message-gap-button-face
+                          'keymap slack-message-gap-load-older-keymap
+                          'help-echo "RET: load the messages before the block below"))))
+    (lui-insert-with-text-properties str
+                                     'slack-gap (cons top bottom)
+                                     'not-tracked-p t)))
+
+(cl-defmethod slack-buffer-render-history ((this slack-message-buffer))
+  "Draw every block of loaded history, with a gap marker in each hole.
+With a single block this is what the buffer always looked like: one
+\(load more) at the top followed by the messages."
+  (let ((room (slack-buffer-room this)))
+    (if (oref room history-start-reached)
+        (let ((lui-time-stamp-position nil))
+          (lui-insert "(no more messages)" t))
+      (slack-buffer-insert-load-more this))
+    (slack-buffer-insert-history-blocks
+     this (slack-room-sorted-messages room))))
+
+(cl-defmethod slack-buffer-insert-history-blocks ((this slack-message-buffer)
+                                                  messages)
+  "Insert MESSAGES, oldest first, with a gap marker in each hole of the history.
+The holes are the ones between the room's message ranges; see \"Message
+ranges\" in slack-room.el.  A message strictly inside a hole is skipped, since
+filling the hole draws it.  Every other message is drawn, one outside all the
+ranges included, so nothing the room holds is hidden unless a hole says so."
+  (let ((gaps (slack-room-gaps (slack-buffer-room this)))
+        (pending nil))
+    (dolist (m messages)
+      (let ((ts (slack-ts m)))
+        ;; M sits at or below the bottom of the next hole: close the block
+        ;; drawn so far and put the marker for that hole under it
+        (while (and gaps (not (string< ts (cdr (car gaps)))))
+          (slack-buffer-insert-message-list this (nreverse pending))
+          (setq pending nil)
+          (slack-buffer-insert-gap this (car (car gaps)) (cdr (car gaps)))
+          (setq gaps (cdr gaps)))
+        (unless (and gaps (string< (car (car gaps)) ts))
+          (push m pending))))
+    (slack-buffer-insert-message-list this (nreverse pending))
+    (dolist (gap gaps)
+      (slack-buffer-insert-gap this (car gap) (cdr gap)))))
 
 (cl-defmethod slack-buffer-init-buffer ((this slack-message-buffer))
   "Initialize and return the display buffer for THIS."
@@ -254,16 +402,13 @@ inserted messages."
       (slack-message-buffer-mode)
       (slack-buffer-set-current-buffer this)
       (goto-char (point-min))
-
-      (slack-buffer-insert-load-more this)
-
-      (let* ((room (slack-buffer-room this))
-             (messages (slack-room-sorted-messages room)))
-        (slack-buffer-insert-messages this messages nil t)))
+      (slack-buffer-render-history this))
     buf))
 
 (defun slack-message-buffer-render-history-state (object state)
-  "Render OBJECT's room history and shared page status from STATE."
+  "Render OBJECT's room history and shared page status from STATE.
+Each hole in the room's history gets a gap marker; see
+`slack-buffer-insert-history-blocks'."
   (let* ((room (slack-buffer-room object))
          (messages (slack-room-sorted-messages room))
          (continuation (or (slack-page-state-continuation state) ""))
@@ -292,7 +437,7 @@ inserted messages."
                               "(no more messages)"
                             "(no messages)")
                           t)))
-          (slack-buffer-insert-messages object messages nil t))
+          (slack-buffer-insert-history-blocks object messages))
         (goto-char lui-output-marker)
         (slack-buffer-insert-page-status object state)
         (set-marker lui-output-marker (point))))
@@ -305,6 +450,41 @@ inserted messages."
      (t
       (goto-char (min (+ (point-min) output-offset)
                       (marker-position lui-output-marker)))))))
+
+(cl-defmethod slack-buffer-redraw ((this slack-message-buffer))
+  "Throw the drawn history away and draw it again from the room.
+Needed when the room gained a whole new block of history, for instance after
+jumping to an old message: the blocks and holes change everywhere, so patching
+the buffer in place would be more work than starting over.
+A buffer presented from the room's history state is drawn again by
+`slack-message-buffer-render-history-state', which keeps its page status row
+and its load-more line in step with that state."
+  (with-current-buffer (slack-buffer-buffer this)
+    (if slack-buffer-page-presentation-token
+        (slack-message-buffer-render-history-state
+         this (oref (slack-buffer-room this) history-state))
+      ;; deleting the drawn history drags point down to its start, so
+      ;; remember where the cursor was and go back there afterwards;
+      ;; restore outside `slack-buffer-widen', which is a `save-excursion'
+      (let ((current-ts (slack-get-ts))
+            (prompt-offset (when (>= (point) (marker-position lui-output-marker))
+                             (- (point) (marker-position lui-output-marker))))
+            (cur-point (point)))
+        (slack-buffer-widen
+         (let ((inhibit-read-only t))
+           (slack-buffer-delete-overlay this)
+           ;; everything before the output marker is drawn history; the prompt
+           ;; and whatever the user is typing live after it and must survive
+           (delete-region (point-min) (marker-position lui-output-marker))
+           (oset this oldest nil)
+           (oset this latest nil)
+           (slack-buffer-render-history this)
+           (slack-buffer-update-marker-overlay this)))
+        (cond
+         (current-ts (slack-buffer-goto current-ts))
+         (prompt-offset (goto-char (+ (marker-position lui-output-marker)
+                                      prompt-offset)))
+         (t (goto-char (min cur-point (point-max)))))))))
 
 (cl-defmethod slack-buffer-update ((this slack-message-buffer) message &key replace)
   "Update THIS buffer with MESSAGE after new data arrives.
@@ -325,7 +505,7 @@ With REPLACE non-nil, replace the rendered message instead of appending."
                                                        (slack-buffer-team this))))
     (slack-buffer-display buf)))
 
-(cl-defmethod slack-buffer-update-lastest ((this slack-message-buffer) latest)
+(cl-defmethod slack-buffer-update-latest ((this slack-message-buffer) latest)
   "Record LATEST as the newest inserted timestamp for THIS buffer."
   (with-slots ((prev-latest latest)) this
     (if (or (null prev-latest)
@@ -363,8 +543,12 @@ CURSOR is the pagination cursor for fetching older messages."
                                                 :oldest latest
                                                 :cursor cursor
                                                 :after-success #'after-success))
-         (after-success (messages next-cursor)
+         (after-success (messages next-cursor &optional _has-more)
                         (slack-room-set-messages room messages team)
+                        ;; everything from the message we already had up to the
+                        ;; newest one that came back is now loaded in one piece
+                        (slack-room-record-fetched-range room messages
+                                                         :oldest latest)
                         (if (and next-cursor (< 0 (length next-cursor)))
                             (paginate next-cursor)
                           (write-messages)))
@@ -459,7 +643,7 @@ would be stale once history is inserted above it."
                       (slack-buffer-update-marker-overlay this)))
                    (when current-ts
                      (slack-buffer-goto current-ts)))))
-             (primary (messages next-cursor)
+             (primary (messages next-cursor &optional _has-more)
                (unwind-protect
                    (when (and (not finished-p)
                               (not primary-committed-p)
@@ -469,8 +653,18 @@ would be stale once history is inserted above it."
                            ;; No asynchronous work occurs between this currentness
                            ;; check and the state commit.  Mutate the room first so
                            ;; a cache error cannot publish a value it never stored.
-                           (slack-room-merge-history-extension
-                            room messages team start-snapshot)
+                           (let ((block-oldest
+                                  (car (car (last (slack-room-ranges room))))))
+                             (slack-room-merge-history-extension
+                              room messages team start-snapshot)
+                             ;; The page continues the newest block of
+                             ;; history downwards, so it joins that block.
+                             (slack-room-record-fetched-range
+                              room messages
+                              :latest block-oldest
+                              :reached-start
+                              (not (and next-cursor
+                                        (< 0 (length next-cursor))))))
                            (let ((merged-messages
                                   (slack-room-sorted-messages room)))
                              (when (slack-page-state-commit-extension
@@ -501,6 +695,147 @@ would be stale once history is inserted above it."
                :after-success #'hydrated
                :on-error #'fail)
             (error (funcall #'fail request-error))))))))
+
+(cl-defmethod slack-buffer-new-messages-between ((this slack-message-buffer)
+                                                 messages after before)
+  "MESSAGES strictly between the timestamps AFTER and BEFORE, oldest first.
+Requests are inclusive of their bounds, and asking for newer messages can
+overshoot into the next block, so the reply usually repeats messages that are
+already on screen.  Either bound may be nil, meaning \"no limit on that side\"."
+  (let ((ret (cl-remove-if-not
+              #'(lambda (m)
+                  (let ((ts (slack-ts m)))
+                    (and (or (null after) (string< after ts))
+                         (or (null before) (string< ts before))
+                         (slack-buffer-visible-message-p this m))))
+              messages)))
+    (cl-sort (copy-sequence ret) #'string< :key #'slack-ts)))
+
+(defun slack-buffer--gap-region (top bottom)
+  "Where the gap marker for the hole between TOP and BOTTOM sits.
+Returns a (START . END) pair, or nil when that marker is not on screen."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((start nil))
+      (while (and (null start) (< (point) (point-max)))
+        (let ((gap (get-text-property (point) 'slack-gap)))
+          (if (and gap
+                   (equal (car gap) top)
+                   (equal (cdr gap) bottom))
+              (setq start (point))
+            (goto-char (or (next-single-property-change (point) 'slack-gap)
+                           (point-max))))))
+      (when start
+        (cons start (or (next-single-property-change start 'slack-gap)
+                        (point-max)))))))
+
+(cl-defmethod slack-buffer-remaining-gap ((this slack-message-buffer) top bottom)
+  "What is left of the hole between TOP and BOTTOM, or nil once it closed."
+  (cl-find-if #'(lambda (gap)
+                  (and (not (string< (car gap) top))
+                       (not (string< bottom (cdr gap)))))
+              (slack-room-gaps (slack-buffer-room this))))
+
+(cl-defmethod slack-buffer-fill-gap ((this slack-message-buffer) top bottom direction)
+  "Load a page of the hole between messages TOP and BOTTOM.
+DIRECTION is `older' to fill upward from the block below the hole, or `newer'
+to fill downward from the block above it.
+
+The two directions ask differently, because of how the API windows work:
+
+  older:  oldest=TOP latest=BOTTOM  -> the newest page inside the hole, and
+                                       has_more nil means the hole is now full
+  newer:  oldest=TOP                -> the oldest page after TOP.  No upper
+                                       bound on purpose: given both bounds
+                                       Slack answers from the BOTTOM end again,
+                                       which is the other button's job.
+
+Either way the page is contiguous, so it is recorded as a range, and the ranges
+work out by themselves whether the hole is now closed (see slack-room.el)."
+  (let ((team (slack-buffer-team this))
+        (room (slack-buffer-room this)))
+    (cl-labels
+        ((after-success (messages _cursor &optional has-more)
+                        (slack-room-set-messages room messages team)
+                        (let* ((complete (not has-more))
+                               (lo (if (eq direction 'older)
+                                       ;; an exhausted window really did reach
+                                       ;; TOP, even if no message sits there
+                                       (if complete
+                                           top
+                                         (slack-messages-oldest-ts messages))
+                                     top))
+                               (hi (if (eq direction 'older)
+                                       bottom
+                                     (or (slack-messages-latest-ts messages)
+                                         ;; nothing after TOP at all: the hole
+                                         ;; was empty, so close it
+                                         (and complete bottom)))))
+                          (when (and lo hi)
+                            (slack-room-add-range room lo hi)))
+                        (slack-buffer-redraw-gap this top bottom direction messages)))
+      (if (eq direction 'older)
+          (slack-conversations-history room team
+                                       :oldest top
+                                       :latest bottom
+                                       :inclusive "true"
+                                       :after-success #'after-success)
+        (slack-conversations-history room team
+                                     :oldest top
+                                     :inclusive "true"
+                                     :after-success #'after-success)))))
+
+(cl-defmethod slack-buffer-redraw-gap ((this slack-message-buffer)
+                                       top bottom direction messages)
+  "Replace the gap marker between TOP and BOTTOM with what was just fetched.
+Only that marker's region is touched, so the rest of the buffer, images
+included, is left alone.  New messages go below a marker that was filled from
+the older side and above one filled from the newer side, which is where they
+belong in time.  When the hole closed, no marker comes back."
+  (with-current-buffer (slack-buffer-buffer this)
+    (slack-buffer-widen
+     (let* ((inhibit-read-only t)
+            (region (slack-buffer--gap-region top bottom))
+            (remaining (slack-buffer-remaining-gap this top bottom))
+            (new-messages (slack-buffer-new-messages-between this messages
+                                                             top bottom)))
+       (if (null region)
+           ;; the marker is gone (the buffer was redrawn under us): rebuild
+           (slack-buffer-redraw this)
+         (delete-region (car region) (cdr region))
+         (unwind-protect
+             (progn
+               (set-marker lui-output-marker (car region))
+               (if (eq direction 'newer)
+                   (progn
+                     (slack-buffer-insert-message-list this new-messages)
+                     (when remaining
+                       (slack-buffer-insert-gap this
+                                                (car remaining)
+                                                (cdr remaining))))
+                 (when remaining
+                   (slack-buffer-insert-gap this
+                                            (car remaining)
+                                            (cdr remaining)))
+                 (slack-buffer-insert-message-list this new-messages)))
+           (lui-recover-output-marker))
+         (slack-buffer-update-marker-overlay this)
+         ;; stay where the user clicked
+         (slack-buffer-goto (if (eq direction 'older) bottom top)))))))
+
+(defun slack-message-gap-load-older ()
+  "Load the messages right before the block below the gap at point."
+  (interactive)
+  (slack-if-let* ((gap (get-text-property (point) 'slack-gap))
+                  (buffer slack-current-buffer))
+      (slack-buffer-fill-gap buffer (car gap) (cdr gap) 'older)))
+
+(defun slack-message-gap-load-newer ()
+  "Load the messages right after the block above the gap at point."
+  (interactive)
+  (slack-if-let* ((gap (get-text-property (point) 'slack-gap))
+                  (buffer slack-current-buffer))
+      (slack-buffer-fill-gap buffer (car gap) (cdr gap) 'newer)))
 
 (cl-defmethod slack-buffer-display-pins-list ((this slack-message-buffer))
   "Open the pinned-items buffer for THIS buffer."
@@ -646,16 +981,22 @@ the message blends with the previous one."
           text)))))
 
 (cl-defmethod slack-buffer-insert ((this slack-message-buffer) message
-                                   &optional not-tracked-p prev-message)
+                                   &optional not-tracked-p prev-message no-merge-p)
   "Insert a rendered representation of MESSAGE for THIS buffer.
 NOT-TRACKED-P suppresses tracking faces.  PREV-MESSAGE is the previous
-message used to decide whether to merge headers."
+message used to decide whether to merge headers.
+With NO-MERGE-P, never fold MESSAGE into the message drawn above it: the caller
+knows the two are not neighbours, which happens at the top of a block of
+history sitting under a gap marker."
   (let* ((lui-time-stamp-format "[%Y-%m-%d %H:%M] ")
          (lui-time-stamp-time (slack-message-time-stamp message))
+         (team (slack-buffer-team this))
          (ts (slack-ts message))
-         (prev (or prev-message (slack-buffer-prev-message this message)))
+         (prev (unless no-merge-p
+                 (or prev-message (slack-buffer-prev-message this message))))
          (merge-message-p (slack-buffer-merge-message-p this message prev))
-         (text (slack-buffer-message-text this message merge-message-p)))
+         (text (slack-buffer-message-text this message merge-message-p))
+         (beg (marker-position lui-output-marker)))
     (when merge-message-p
       (save-excursion
         (goto-char lui-output-marker)
@@ -675,7 +1016,10 @@ message used to decide whether to merge headers."
      'ts ts
      'slack-last-ts lui-time-stamp-last
      'cursor-sensor-functions '(slack-buffer-subscribe-cursor-event))
-    (lui-insert "" t)))
+     (lui-insert "" t)
+     (slack-message-fold--maybe-auto-fold beg (marker-position lui-output-marker))
+     (when (and team (slack-team-animate-image-p team))
+       (slack-buffer-animate-images (slack-buffer-buffer this)))))
 
 (cl-defmethod slack-buffer-replace ((this slack-message-buffer) message)
   "Replace the rendered MESSAGE in THIS buffer."
@@ -716,7 +1060,9 @@ message used to decide whether to merge headers."
               (when end
                 (put-text-property (point) end
                                    'merged-message-p
-                                   merge-message-p)))
+                                   merge-message-p))
+              (slack-message-fold--maybe-auto-fold
+               (point) (or end (point-max))))
             (slack-if-let*
                 ((next (slack-buffer-next-message this
                                                   message))
@@ -735,7 +1081,10 @@ message used to decide whether to merge headers."
                   (unless (eq merged-message-p merge-message-p)
                     (slack-buffer-replace this next)))))))))
 
-  (slack-buffer-update-marker-overlay this))
+  (slack-buffer-update-marker-overlay this)
+  (let ((team (slack-buffer-team this)))
+    (when (and team (slack-team-animate-image-p team))
+      (slack-buffer-animate-images (slack-buffer-buffer this)))))
 
 (defun slack-message-buffer-detect-ts-changed ()
   "Run per-message hooks when point moves to a different message timestamp."
@@ -898,13 +1247,15 @@ Call SUCCESS-CALLBACK after supplemental identity hydration."
            (release-snapshot)
            (when (current-p)
              (slack-page-state-ready state generation)))
-         (primary (messages cursor)
+         (primary (messages cursor &optional _has-more)
            (unwind-protect
                (when (current-p)
                  (condition-case merge-error
                      (progn
                        (slack-room-merge-history-page
                         room messages team start-snapshot)
+                       (slack-room-history-record-first-page
+                        room messages cursor)
                        (funcall success
                                 (slack-room-sorted-messages room)
                                 cursor
@@ -935,6 +1286,25 @@ Call SUCCESS-CALLBACK after supplemental identity hydration."
             (error (fail open-error)))
         (request-history)))))
 
+(defun slack-room-history-record-first-page (room messages cursor)
+  "Record MESSAGES, the newest page of ROOM's history, as one block.
+The page replaces what the room's history state held, so the message ranges
+start over from it: one block running from the oldest message of the page to
+the newest message ROOM holds, since whatever is newer than the page arrived
+live.  An empty CURSOR means the page reached the start of the history."
+  (let* ((page-latest (slack-messages-latest-ts messages))
+         (room-latest (car (last (oref room message-ids))))
+         (latest (if (and page-latest room-latest
+                          (string< page-latest room-latest))
+                     room-latest
+                   page-latest)))
+    (oset room message-ranges '())
+    (oset room history-start-reached nil)
+    (slack-room-record-fetched-range
+     room messages
+     :latest latest
+     :reached-start (not (and cursor (< 0 (length cursor)))))))
+
 (cl-defmethod slack-room-update-buffer ((this slack-room) team message replace)
   "Update THIS room's message buffer on TEAM with MESSAGE, or REPLACE it."
   (slack-if-let* ((buffer (slack-buffer-find 'slack-message-buffer team this)))
@@ -942,8 +1312,10 @@ Call SUCCESS-CALLBACK after supplemental identity hydration."
     (and slack-buffer-create-on-notify
          (slack-conversations-history
           this team
-          :after-success #'(lambda (messages cursor)
+          :after-success #'(lambda (messages cursor &optional has-more)
                              (slack-room-set-messages this messages team)
+                             (slack-room-record-fetched-range this messages
+                                                              :reached-start (not has-more))
                              (tracking-add-buffer
                               (slack-buffer-buffer
                                (slack-create-message-buffer this cursor team))
@@ -1150,6 +1522,19 @@ nor saved."
       (slack-buffer-remove-reaction-from-message buf
                                                  (slack-get-ts))))
 
+(defun slack-emoji-dwim ()
+  "Select an emoji and use it the way the cursor suggests.
+While typing, in the input area or in a compose or edit buffer, the
+emoji is inserted at point, as `slack-insert-emoji' does.  On a message
+it is sent as a reaction to that message, as `slack-message-add-reaction'
+does.  The input area wins over the message under it, so typed text that
+inherited a message timestamp still inserts."
+  (interactive)
+  (cond ((slack-buffer-in-input-area-p) (slack-insert-emoji))
+        ((slack-get-ts) (slack-message-add-reaction))
+        ((derived-mode-p 'lui-mode) (user-error "No Slack message at point"))
+        (t (slack-insert-emoji))))
+
 (defun slack-message-display-room ()
   "Open the room whose id is stored at point."
   (interactive)
@@ -1159,6 +1544,18 @@ nor saved."
        (room-id (get-text-property (point) 'room-id))
        (room (slack-room-find room-id team)))
       (slack-room-display room team)))
+
+(defun slack-user-display-profile ()
+  "Open the user profile buffer for the @mention at point.
+Reads the `user-id' text property placed on mention text by
+`slack-unescape-@' and block Kit rendering."
+  (interactive)
+  (slack-if-let*
+      ((buffer slack-current-buffer)
+       (team (slack-buffer-team buffer))
+       (user-id (get-text-property (point) 'user-id)))
+      (slack-buffer-display
+       (slack-create-user-profile-buffer team user-id))))
 
 (defun slack-im-select ()
   "Prompt to pick an open direct-message room and display it."
@@ -1197,6 +1594,25 @@ nor saved."
                          nconc channels)
                 team)))
     (slack-room-display room team)))
+
+(defun slack-channel-select-archived ()
+  "Select an archived channel to display.
+Archived channels count as hidden rooms, so the regular selection leaves
+them out; they are fetched first, then offered on their own.  Once
+fetched they stay in the team for the session, which is also what lets
+`slack-open-url' open a link to an archived channel."
+  (interactive)
+  (message "Fetching archived slack channel asynchronously..." )
+  (let ((team (slack-team-select)))
+    (slack-channel-list-update-archived
+     team
+     #'(lambda (team)
+         (slack-if-let* ((rooms (slack-channel-archived team))
+                         (alist (slack-room-names rooms team))
+                         (room (slack-select-from-list
+                                   (alist "Select archived channel: "))))
+             (slack-room-display room team)
+           (slack-log "No archived channel found" team :level 'info))))))
 
 (cl-defmethod slack-buffer-display-im ((this slack-user-profile-buffer))
   "Display THIS profile IM message."
@@ -1492,7 +1908,7 @@ and after paginations never delete each other's marker."
            (slack-room-history-release-snapshot room snapshot)
            (when (functionp on-error)
              (apply on-error errors)))
-         (success (messages _cursor snapshot)
+         (success (messages _cursor snapshot requested-ts)
            (unwind-protect
                (condition-case pagination-error
                    (let* ((room-messages (oref room messages))
@@ -1514,8 +1930,18 @@ and after paginations never delete each other's marker."
                           (anchor-ts
                            (slack-messages-paginate--anchor-ts
                             direction messages message-ts)))
+                     ;; Write down what the room held before the far-away
+                     ;; page lands, so the hole between the two stays known.
+                     (slack-room-ensure-ranges room)
                      (slack-room-merge-history-extension
                       room messages team snapshot)
+                     ;; The request was anchored at REQUESTED-TS, so the page
+                     ;; is one block of history that reaches it.
+                     (if (eq direction 'before)
+                         (slack-room-record-fetched-range
+                          room messages :latest requested-ts)
+                       (slack-room-record-fetched-range
+                        room messages :oldest requested-ts))
                      (update-buffer (slack-room-sorted-messages room)
                                     anchor-ts load-more-p)
                      (when (functionp after-success)
@@ -1531,8 +1957,8 @@ and after paginations never delete each other's marker."
                   ts-key anchor-ts
                   :inclusive "true"
                   :after-success
-                  (lambda (messages cursor)
-                    (success messages cursor snapshot))
+                  (lambda (messages cursor &optional _has-more)
+                    (success messages cursor snapshot anchor-ts))
                   :on-error
                   (lambda (&rest errors)
                     (apply #'fail snapshot errors)))

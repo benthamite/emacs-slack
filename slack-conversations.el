@@ -144,25 +144,19 @@ ON-ERRORS receives the :errors list; ON-SUCCESS receives the response data."
                                                               (slack-room-members room)
                                                               :test #'string=)))
                                              users))))
-         (users nil))
-    (cl-labels
-        ((already-selected-p
-          (user-name)
-          (cl-find-if #'(lambda (e)
-                          (string= e
-                                   (plist-get (cdr user-name)
-                                              :id)))
-                      users))
-         (filter-selected (user-names)
-                          (cl-remove-if #'already-selected-p
-                                        user-names)))
-      (cl-loop for i from 1 upto 30
-               as candidates = (filter-selected user-names)
-               as selected = (slack-select-from-list
-                                 (candidates "Select User: "))
-               while selected
-               do (push (plist-get selected :id) users)))
-    (setq users (mapconcat #'identity users ","))
+         ;; `slack-select-multiple' ends the selection with an empty
+         ;; RET and removes already picked users from the candidates
+         ;; itself, the same mechanism group DMs, usergroup updates and
+         ;; file sharing use.
+         (users (slack-select-multiple
+                 #'(lambda (loop-count)
+                     (if (< 0 loop-count)
+                         "Select another user (or leave empty): "
+                       "Select user: "))
+                 user-names)))
+    (setq users (mapconcat (lambda (user) (plist-get user :id))
+                           users
+                           ","))
     (cl-labels
         ((errors-handler
           (errors)
@@ -294,10 +288,12 @@ ON-ERRORS receives the :errors list; ON-SUCCESS receives the response data."
                       (cons "user" (plist-get user :id)))
         :success (slack-conversations-success-handler team))))))
 
-(defun slack-conversations-list (team success-callback &optional types)
+(defun slack-conversations-list (team success-callback &optional types include-archived)
   "Retrieve the list of conversations for TEAM.
 Run SUCCESS-CALLBACK on success with three arguments: CHANNELS,
 GROUPS, and IMS.  Also limit to conversation TYPES when provided.
+With INCLUDE-ARCHIVED, archived channels are listed too, whatever
+`slack-exclude-archived-channels' says.
 On error, SUCCESS-CALLBACK is called with whatever partial data
 was accumulated so the loading chain is never silently broken."
   (let ((cursor nil)
@@ -362,7 +358,9 @@ was accumulated so the loading chain is never silently broken."
              slack-conversations-list-url
              team
              :params (list (cons "types" (mapconcat #'identity types ","))
-                           (and slack-exclude-archived-channels (cons "exclude_archived" "true"))
+                           (and slack-exclude-archived-channels
+                                (not include-archived)
+                                (cons "exclude_archived" "true"))
                            (and cursor (cons "cursor" cursor))
                            (cons "limit" "999"))
              :success #'on-success
@@ -370,53 +368,53 @@ was accumulated so the loading chain is never silently broken."
       (request))))
 
 
-(defun slack-conversations-list--safe-for-rate-limiting (team success-callback)
+(defun slack-conversations-list--safe-for-rate-limiting (team success-callback &optional after-all)
   "Retrieve the list of conversations for TEAM.
-Run SUCCESS-CALLBACK once, after all conversation types have been
-fetched.  Invoking it per type would re-run the caller's completion
-side effects (counts refresh, users.info bursts, \"Slack is ready!\")
-up to four times per refresh — the very traffic this rate-limit
-optimized variant exists to avoid.
+Run SUCCESS-CALLBACK with the conversations of each type as they
+arrive, then AFTER-ALL, when given, once every type is in.  Whatever
+must happen once per refresh (counts refresh, users.info bursts,
+\"Slack is ready!\") belongs in AFTER-ALL: SUCCESS-CALLBACK runs four
+times.  A type whose fetch fails still reports what it got (see
+`slack-conversations-list'), so the later types and AFTER-ALL run
+all the same.
 
 This is an optimized call for rate limiting:
 it does a call for each type and `slack-conversation-list' doesn't do
 more than 20 api calls."
-  (let ((all-channels nil)
-        (all-groups nil)
-        (all-ims nil))
-    (cl-labels
-        ((fetch (types next)
+  (cl-labels
+      ((fetch (types)
+         (if (null types)
+             (when (functionp after-all)
+               (funcall after-all))
            (slack-conversations-list
             team
             (lambda (channels groups ims)
-              (setq all-channels (append all-channels channels)
-                    all-groups (append all-groups groups)
-                    all-ims (append all-ims ims))
+              (funcall success-callback channels groups ims)
               (slack-log (format "slack-conversations-list: completed %s channels:%s groups:%s ims:%s"
-                                 (mapconcat #'identity types ",")
-                                 (length channels) (length groups) (length ims))
+                                 (car types) (length channels) (length groups) (length ims))
                          team :level 'info)
-              (funcall next))
-            types)))
-      (fetch
-       (list "private_channel")
-       (lambda ()
-         (fetch
-          (list "mpim")
-          (lambda ()
-            (fetch
-             (list "im")
-             (lambda ()
-               (fetch
-                (list "public_channel")
-                (lambda ()
-                  (funcall success-callback
-                           all-channels all-groups all-ims))))))))))))
+              (fetch (cdr types)))
+            (list (car types))))))
+    (fetch '("private_channel" "mpim" "im" "public_channel"))))
 
 (defun slack-conversations-info (channel-id team &optional after-success on-error)
   "Fetch info for CHANNEL-ID in TEAM and run AFTER-SUCCESS or ON-ERROR."
   (slack-request
    (slack-conversations-info-request channel-id team after-success on-error)))
+
+(defun slack-room-find-or-fetch (room-id team callback)
+  "Call CALLBACK with the room ROOM-ID of TEAM, fetching it when unknown.
+A channel that is archived, or that we never joined, is not part of the
+room list emacs-slack keeps (see `slack-exclude-archived-channels'), but
+conversations.info still knows it, so one is fetched before giving up."
+  (slack-if-let* ((room (slack-room-find room-id team)))
+      (funcall callback room)
+    (slack-conversations-info
+     room-id team
+     #'(lambda ()
+         (slack-if-let* ((room (slack-room-find room-id team)))
+             (funcall callback room)
+           (error "Could not find room %s in %s" room-id (oref team name)))))))
 
 (defun slack-conversations-info-request (channel-id team &optional after-success on-error)
   "Build a request object fetching info for CHANNEL-ID in TEAM.
@@ -572,11 +570,12 @@ ON-ERROR handles failures."
         ((fail (&rest args)
            (when (functionp on-error)
              (apply on-error args)))
-         (callback (messages next-cursor)
+         (callback (messages next-cursor has-more)
            (when (functionp after-success)
              (funcall after-success
                       messages
-                      next-cursor)))
+                      next-cursor
+                      has-more)))
          (success (&key data &allow-other-keys)
            (slack-request-handle-error
             (data "slack-conversations-history"
@@ -588,6 +587,11 @@ ON-ERROR handles failures."
                       (let* ((meta (plist-get data :response_metadata))
                              (next-cursor
                               (or (plist-get meta :next_cursor) ""))
+                             ;; `has_more' answers "is there more inside the window I
+                             ;; asked for?", not "does the channel have older messages?".
+                             ;; So when we pass both OLDEST and LATEST and get nil back,
+                             ;; we know that whole window is now loaded.
+                             (has-more (eq t (plist-get data :has_more)))
                              (messages
                               (cl-loop for e in (plist-get data :messages)
                                        collect
@@ -597,10 +601,10 @@ ON-ERROR handles failures."
                                team
                                (cl-loop for m in messages
                                         nconc (slack-message-user-ids m)))))
-                        (list messages next-cursor user-ids)))
+                        (list messages next-cursor has-more user-ids)))
                     #'fail)))
               (when normalized
-                (pcase-let ((`(,messages ,next-cursor ,user-ids)
+                (pcase-let ((`(,messages ,next-cursor ,has-more ,user-ids)
                              (cdr normalized)))
                   (when (functionp on-primary-page)
                     (funcall on-primary-page messages next-cursor))
@@ -608,8 +612,8 @@ ON-ERROR handles failures."
                       (slack-user-info-request
                        user-ids team
                        :after-success
-                       (lambda () (callback messages next-cursor)))
-                    (callback messages next-cursor))))))))
+                       (lambda () (callback messages next-cursor has-more)))
+                    (callback messages next-cursor has-more))))))))
       (slack-request
        (slack-request-create
         slack-conversations-history-url

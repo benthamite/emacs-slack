@@ -26,6 +26,7 @@
 (require 'eieio)
 (require 'slack-util)
 (require 'slack-request)
+(require 'slack-log)
 (require 'slack-team)
 (require 'slack-file)
 (require 'slack-buffer)
@@ -449,6 +450,14 @@ CANDIDATES are unpublished `(ROOM . MESSAGE)' pairs from the same response."
                     (slack-room-find-message room (slack-ts item)))))
         (slack-message-user-ids message)))))))
 
+(defun slack-team-saved-message-p (team ts &optional room-id)
+  "Return t when TEAM has a saved for later item for the message at TS.
+ROOM-ID, when given, must match the item's channel: a timestamp only
+identifies a message within its own room.  Messages saved before this
+session are only known through this list, so it is what the starred
+highlight is drawn from."
+  (and (slack-ts-saved-p team ts nil room-id) t))
+
 (defun slack-stars-list-request
     (team &optional cursor after-success on-error on-primary-page)
   "Fetch TEAM's saved items from CURSOR.
@@ -541,12 +550,18 @@ The first four argument positions remain compatible with older callers."
        (signal (car request-error) (cdr request-error)))))))
 
 (defun slack-star-api-request
-    (url params team &optional optimistic-change on-success)
+    (url params team &optional optimistic-change on-success success-msg)
   "Send a saved-item request to URL with PARAMS for TEAM.
 OPTIMISTIC-CHANGE, when non-nil, runs before the request starts.  Its saved
 cache mutation remains replayable until the write reaches a terminal outcome.
 ON-SUCCESS, when non-nil, is called without arguments after Slack accepts the
-request."
+request.  SUCCESS-MSG, when non-nil, is logged at info level once Slack
+accepts the request, so the user knows the change landed.  A string in
+OPTIMISTIC-CHANGE's position is taken as SUCCESS-MSG, for callers that
+pass URL, PARAMS, TEAM, SUCCESS-MSG and an after-success function."
+  (when (stringp optimistic-change)
+    (setq success-msg optimistic-change
+          optimistic-change nil))
   (let ((write
          (when optimistic-change
            (slack-star-pending-write-start team))))
@@ -562,7 +577,9 @@ request."
             (data url #'api-failed)
             (when write
               (slack-star-pending-write-succeed team write))
-            (when on-success
+            (when success-msg
+              (slack-log success-msg team :level 'info))
+            (when (functionp on-success)
               (funcall on-success)))))
       (condition-case request-error
           (progn
@@ -583,11 +600,42 @@ request."
          (fail-write)
          (signal (car request-error) (cdr request-error)))))))
 
+(defun slack-star-api-request-message (url params team message starred-p)
+  "Send the stars API request for URL with PARAMS to TEAM for MESSAGE.
+STARRED-P is the state MESSAGE will be in once the request succeeds:
+the message is flipped to it and its buffers are redrawn, so the
+starred highlight shows up without waiting for a star event.  When
+PARAMS names the message's room and timestamp, TEAM's saved cache is
+brought to the same state."
+  (slack-star-api-request
+   url params team nil
+   (lambda ()
+     (let ((room-id (cdr (assoc "item_id" params)))
+           (ts (cdr (assoc "ts" params))))
+       (when (and (stringp room-id) (stringp ts))
+         (if starred-p
+             (slack-team-mark-saved team room-id ts)
+           (slack-team-mark-unsaved team ts "message" room-id))))
+     (if starred-p
+         (slack-message-star-added message)
+       (slack-message-star-removed message))
+     (slack-message-replace-buffer message team))
+   (if starred-p
+       "Successfully starred message."
+     "Successfully unstarred message.")))
+
 (cl-defmethod slack-star-remove-star
-  ((this slack-star) ts team &optional item-type item-id optimistic-change)
+  ((this slack-star) ts team
+   &optional item-type item-id optimistic-change after-success)
   "Remove from THIS stars the saved item at TS for TEAM.
 Optional ITEM-TYPE and ITEM-ID disambiguate equal timestamps.
-OPTIMISTIC-CHANGE is forwarded to `slack-star-api-request'."
+OPTIMISTIC-CHANGE is forwarded to `slack-star-api-request'.
+AFTER-SUCCESS runs once the removal is confirmed.  A function in
+ITEM-TYPE's position is taken as AFTER-SUCCESS, for callers that pass
+only THIS, TS, TEAM and AFTER-SUCCESS."
+  (when (functionp item-type)
+    (setq after-success item-type
+          item-type nil))
   (slack-if-let* ((item
                    (--find
                     (slack-star-item-matches-p it ts item-type item-id)
@@ -596,7 +644,18 @@ OPTIMISTIC-CHANGE is forwarded to `slack-star-api-request'."
                               (list (cons "ts" ts)
                                     (cons "item_id" (oref item item-id))
                                     (cons "item_type" (oref item item-type)))
-                              team optimistic-change)
+                              team optimistic-change
+                              (lambda ()
+                                ;; keep the local model in sync, the star
+                                ;; events this used to rely on are legacy;
+                                ;; an optimistic change has already done it
+                                (unless optimistic-change
+                                  (slack-team-mark-unsaved
+                                   team ts (oref item item-type)
+                                   (oref item item-id)))
+                                (when (functionp after-success)
+                                  (funcall after-success)))
+                              "Successfully unstarred message.")
     (error "Could not find star to remove for ts")))
 
 (defun slack-star--contains-ts-p (star ts &optional item-type item-id)

@@ -102,14 +102,19 @@ success.")
   "Return non-nil when MESSAGE mentions the user or a usergroup on TEAM."
   (and (not (slack-message-minep message team))
        (let* ((body (or (slack-message-body message team) ""))
+              (self-id (oref team self-id))
+              (self-name (or (ignore-errors (slack-user-name self-id team))
+                             (plist-get (oref team self) :name)))
               (search-text (if (oref message attachments)
                                (concat body "\n" (slack-message--attachments-text message team))
                              body)))
          ;; Names and handles are literal text; unquoted they act as
          ;; regexps (\"@john.doe\" matches \"@johnXdoe\", \"[\" signals).
-         (or (string-match (regexp-quote
-                            (format "@%s" (plist-get (oref team self) :name)))
-                           search-text)
+         (or (and self-name
+                  (string-match (regexp-quote (concat "@" self-name))
+                                search-text))
+             (string-match (regexp-quote (format "<@%s>" self-id))
+                           (or (oref message text) ""))
              (cl-find-if #'(lambda (usergroup)
                              (and (slack-usergroup-include-user-p
                                    usergroup

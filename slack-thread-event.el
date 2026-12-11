@@ -29,15 +29,20 @@
 
 (defclass slack-thread-event (slack-event slack-message-event-processable) ())
 
+(defun slack-thread-event-subscription (event)
+  "Return (CHANNEL . THREAD-TS) named by EVENT's subscription payload."
+  (let ((subscription (plist-get (oref event payload) :subscription)))
+    (cons (plist-get subscription :channel)
+          (plist-get subscription :thread_ts))))
+
 (cl-defmethod slack-event-find-message ((this slack-thread-event) team)
   "Return the message referenced by the thread event event from TEAM, or nil.
-THIS is the slack-thread-event instance.  A drop is logged: losing a
-subscribe/unsubscribe for an uncached parent silently changes which
-threads notify."
-  (let* ((payload (oref this payload))
-         (subscription (plist-get payload :subscription))
-         (channel (plist-get subscription :channel))
-         (thread-ts (plist-get subscription :thread_ts))
+THIS is the slack-thread-event instance.  A drop is logged: an event
+for an uncached parent cannot update that message (the room still
+records the subscription, see `slack-thread-event-record-subscription')."
+  (let* ((parts (slack-thread-event-subscription this))
+         (channel (car parts))
+         (thread-ts (cdr parts))
          (room (slack-room-find channel team))
          (message (and room (slack-room-find-message room thread-ts))))
     (unless message
@@ -45,6 +50,17 @@ threads notify."
                          channel thread-ts)
                  team :level 'warn))
     message))
+
+(defun slack-thread-event-record-subscription (event team subscribed)
+  "Record that EVENT's thread is followed, or not, for TEAM.
+The room keeps the answer, so a subscription for a thread we have no root for
+is not lost: `thread_subscribed' is sent once and never repeated."
+  (let* ((parts (slack-thread-event-subscription event))
+         (room (slack-room-find (car parts) team)))
+    (when room
+      (if subscribed
+          (slack-room-subscribe-thread room (cdr parts))
+        (slack-room-unsubscribe-thread room (cdr parts))))))
 
 (defclass slack-thread-marked-event (slack-thread-event) ())
 
@@ -70,6 +86,10 @@ THIS is the slack-thread-marked-event instance."
   (make-instance 'slack-thread-subscribed-event
                  :payload payload))
 
+(cl-defmethod slack-event-update ((this slack-thread-subscribed-event) team)
+  (slack-thread-event-record-subscription this team t)
+  (cl-call-next-method))
+
 (cl-defmethod slack-event-save-message ((this slack-thread-subscribed-event) message team)
   "Persist the message carried by the thread subscribed event event into TEAM.
 THIS is the slack-thread-subscribed-event instance."
@@ -87,6 +107,10 @@ THIS is the slack-thread-subscribed-event instance."
   "Create and return a new thread unsubscribed event instance from PAYLOAD."
   (make-instance 'slack-thread-unsubscribed-event
                  :payload payload))
+
+(cl-defmethod slack-event-update ((this slack-thread-unsubscribed-event) team)
+  (slack-thread-event-record-subscription this team nil)
+  (cl-call-next-method))
 
 (cl-defmethod slack-event-save-message ((this slack-thread-unsubscribed-event) message team)
   "Persist the message carried by the thread unsubscribed event event into TEAM.

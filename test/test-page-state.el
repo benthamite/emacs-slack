@@ -1,6 +1,12 @@
 ;;; test-page-state.el --- async page-state tests  -*- lexical-binding: t; -*-
 
 (require 'ert)
+;; Before anything else: no test may open a browser, reach the network
+;; or read the Keychain (see `slack-test-guard.el').
+(load (expand-file-name "slack-test-guard"
+                        (file-name-directory
+                         (or load-file-name buffer-file-name)))
+      nil t)
 (require 'slack-page-state)
 (require 'slack-team)
 

@@ -134,8 +134,9 @@ TEAM is the team argument."
               desc))))
 
 (cl-defmethod slack-command-run ((command slack-command) team channel
-                                 &key (text nil))
-  "Execute slash COMMAND in CHANNEL for TEAM with optional TEXT argument."
+                                 &key (text nil) (thread-ts nil))
+  "Execute slash COMMAND in CHANNEL for TEAM with optional TEXT argument.
+THREAD-TS, when non-nil, runs the command in that thread."
   (let ((disp "")
         (client-token (slack-team-client-token team))
         (command (oref command name)))
@@ -155,6 +156,7 @@ TEAM is the team argument."
                                                            :id (plist-get user :id)
                                                            :type "message"
                                                            :channel channel
+                                                           :thread_ts thread-ts
                                                            :ts (number-to-string (time-to-seconds))))
                                             (event (slack-create-message-event payload)))
                                 (slack-event-update event team)
@@ -167,6 +169,8 @@ TEAM is the team argument."
                         (cons "client_token" client-token)
                         (cons "command" command)
                         (cons "channel" channel)
+                        (when thread-ts
+                          (cons "thread_ts" thread-ts))
                         (when text
                           (cons "text" text)))
           :success #'on-success)))))))
@@ -181,7 +185,8 @@ TEAM is the team argument."
               (slack-command-run (car command-and-arg)
                                  team
                                  (oref room id)
-                                 :text (cdr command-and-arg))
+                                 :text (cdr command-and-arg)
+                                 :thread-ts (slack-buffer-thread-ts buf))
             (error "Unknown slash command: %s"
                    (car (split-string message))))
         (slack-buffer-send-message buf message))))

@@ -7,6 +7,12 @@
 ;;; Code:
 
 (require 'ert)
+;; Before anything else: no test may open a browser, reach the network
+;; or read the Keychain (see `slack-test-guard.el').
+(load (expand-file-name "slack-test-guard"
+                        (file-name-directory
+                         (or load-file-name buffer-file-name)))
+      nil t)
 (require 'cl-lib)
 (require 'eieio)
 (require 'slack)

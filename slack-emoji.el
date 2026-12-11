@@ -56,6 +56,47 @@
 (defvar slack-emoji-job-interval 10 "How many seconds have to pass in between batch processing.")
 (defvar slack-emoji-all nil "List of all emojis found.")
 
+(defvar slack-emoji--shortcode-boundary-rule nil
+  "Non-nil once the standalone-shortcode rule is installed in emojify.")
+
+(defun slack-emoji-shortcode-standalone-p (_emoji text buffer start end &optional _target)
+  "Return non-nil if the `:name:' shortcode TEXT may be displayed as an emoji.
+
+START and END are the buffer positions of TEXT in BUFFER.  The Slack
+app only substitutes shortcodes that stand on their own, so the
+`:00:' inside the timestamp 17:00:00 stays plain text.  emojify has
+no such rule: once a workspace emoji with a numeric name (`:00:',
+`:100:', `:404:', ...) is synced into `emojify-user-emojis', every
+timestamp, duration and version number in a message gets mangled.
+Apply the same boundary rule as the Slack app, in slack buffers
+only: a shortcode counts only when neither the character before it
+nor the one after it is a letter or digit."
+  (if (not (string-prefix-p ":" text))
+      ;; not a `:name:' shortcode (emojify's composed-text phase);
+      ;; leave it alone
+      t
+    (with-current-buffer buffer
+      (or (not (string-prefix-p "slack-" (symbol-name major-mode)))
+          (let ((prev (and (> start (point-min))
+                           (char-after (1- start))))
+                (next (and (< end (point-max))
+                           (char-after end))))
+            (and (or (null prev)
+                     (not (string-match-p "[[:alnum:]]" (string prev))))
+                 (or (null next)
+                     (not (string-match-p "[[:alnum:]]" (string next))))))))))
+
+(defun slack-emoji-install-shortcode-boundary-rule ()
+  "Teach emojify to only substitute standalone shortcodes in slack buffers.
+See `slack-emoji-shortcode-standalone-p' for why this is needed.
+Idempotent."
+  (unless slack-emoji--shortcode-boundary-rule
+    (setq slack-emoji--shortcode-boundary-rule t)
+    ;; emojify offers no public hook for this; advice on its propertize
+    ;; entry point is the narrowest interception available.
+    (advice-add 'emojify--propertize-text-for-emoji :before-while
+                #'slack-emoji-shortcode-standalone-p)))
+
 (defun slack-emoji-run-job ()
   "Run first job of `slack-emoji-jobs-to-run'."
   (if-let ((job-to-run (-first-item slack-emoji-jobs-to-run)))
@@ -66,12 +107,23 @@
     (setq slack-emoji-job-runner nil)
     (setq slack-emoji-all nil)))
 
+(defun slack-emoji-upsert-user-emoji (emoji)
+  "Replace the cached user emoji with the same shortcode as EMOJI."
+  (setq emojify-user-emojis
+        (cons emoji
+              (cl-remove (car emoji) emojify-user-emojis
+                         :test #'string=
+                         :key #'car))))
+
 (defun slack-download-emoji (team after-success)
   "Download TEAM emojis and run AFTER-SUCCESS on the downloaded paths.
 This runs asynchronously, splitting the emojis in batches of
 `slack-emoji-job-batch-size,' every `slack-emoji-job-interval'
 seconds."
   (when (and (require 'emojify nil t) (eq slack-emoji-jobs-to-run nil))
+    ;; workspace emoji names (numeric ones in particular) must not
+    ;; substitute inside timestamps and the like
+    (slack-emoji-install-shortcode-boundary-rule)
     ;; create slack image file directory if it doesn't exist, otherwise curl complains
     (ignore-errors (mkdir slack-image-file-directory 'parent-if-needed))
     (cl-labels
@@ -95,9 +147,7 @@ seconds."
                 raw-url))))
          (push-new-emoji (emoji)
            (puthash (car emoji) t (oref team emoji-master))
-           (cl-pushnew emoji emojify-user-emojis
-                       :test #'string=
-                       :key #'car))
+           (slack-emoji-upsert-user-emoji emoji))
          (on-success
            (&key data &allow-other-keys)
            (slack-request-handle-error
@@ -187,8 +237,8 @@ post-processing."
 On Emacs 29+, use `completing-read' with glyph-prefixed display.
 On older versions, use `emojify-completing-read' when available."
   (unless (< 0 (hash-table-count slack-emoji-master))
-    (slack-emoji-fetch-master-data
-     (car (hash-table-values slack-teams-by-token))))
+    (slack-emoji-fetch-master-data team))
+  (slack-emoji-sync-team-emoji-master team)
   (if (or (slack-native-emoji-p)
           (not (fboundp 'emojify-completing-read))
           (not (fboundp 'emojify-download-emoji-maybe)))
@@ -286,20 +336,27 @@ that buffers created before the data arrived get their
   "Fetch the master emoji list synchronously and populate `slack-emoji-master'.
 TEAM is used for the HTTP request context.  Blocks until the data
 is downloaded; use `slack-emoji-fetch-master-data-async' during
-startup to avoid freezing Emacs."
-  (cl-labels
-      ((success (&key data &allow-other-keys)
-         (slack-request-handle-error
-          (data "slack-emoji-fetch-master-data")
-          (slack-emoji--store-master-data data))))
-    (slack-request
-     (slack-request-create
-      slack-emoji-master-data-url
-      team
-      :type "GET"
-      :success #'success
-      :without-auth t
-      :sync t))))
+startup to avoid freezing Emacs.
+
+The request is synchronous, and `slack-request' drops `:success'
+callbacks for sync requests, so the response has to be read here.
+As written before, the callback never ran and the hash stayed
+empty, which made `slack-select-emoji''s predicate reject every
+candidate and the emoji picker list nothing."
+  (let* ((req (slack-request
+               (slack-request-create
+                slack-emoji-master-data-url
+                team
+                :type "GET"
+                :without-auth t
+                :sync t)))
+         (data (and req
+                    (slot-boundp req 'response)
+                    (oref req response)
+                    (request-response-data (oref req response)))))
+    (slack-request-handle-error
+     (data "slack-emoji-fetch-master-data")
+     (slack-emoji--store-master-data data))))
 
 (defun slack-emoji-fetch-master-data-async (team)
   "Fetch the master emoji list asynchronously.
@@ -383,6 +440,23 @@ emojify's database when it is loaded."
                (when (gethash shortcode (oref team emoji-master))
                  (throw 'found t)))
              slack-teams-by-token)))
+
+(defun slack-emoji-sync-team-emoji-master (team)
+  "Populate TEAM's `emoji-master' from what emojify already knows.
+
+`slack-download-emoji' fills the team table as it downloads, but
+reconnecting with fresh credentials (say after a token refresh)
+creates a new team object while the batched download keeps filling
+the old one: a reconnected team can end up with an empty table
+despite the emojis being loaded.  The picker's predicate looks
+emojis up in that table, so rebuild it when it is empty.  The
+emojis are already in `emojify-user-emojis' (alist keyed by
+\":name:\" strings), so this needs no network."
+  (when (and (boundp 'emojify-user-emojis)
+             (< 0 (length emojify-user-emojis))
+             (zerop (hash-table-count (oref team emoji-master))))
+    (dolist (emoji emojify-user-emojis)
+      (puthash (car emoji) t (oref team emoji-master)))))
 
 (defun slack-insert-emoji ()
   "Insert emoji in slack buffer."

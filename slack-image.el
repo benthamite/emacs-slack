@@ -25,6 +25,7 @@
 ;;; Code:
 (require 'slack-util)
 (require 'slack-team)
+(require 'slack-request)
 
 (defcustom slack-profile-image-file-directory temporary-file-directory
   "Default directory for slack profile images."
@@ -43,6 +44,14 @@
 
 (defcustom slack-render-image-p (display-graphic-p)
   "If t, images in messages are rendered."
+  :type 'boolean
+  :group 'slack)
+
+(defcustom slack-image-open-externally nil
+  "If non-nil, `slack-image-open-at-point' opens images in the
+system default image viewer instead of an Emacs buffer.
+A prefix argument to `slack-image-open-at-point' reverses this
+behavior for that invocation."
   :type 'boolean
   :group 'slack)
 
@@ -82,7 +91,8 @@ the bottom."
   "Return a copy of IMAGE shrunk to MAX-HEIGHT while preserving aspect ratio."
   (unless (image-type-available-p 'imagemagick)
     (error "Need Imagemagick"))
-  (if max-height
+  (if (and max-height
+           (not (image-multi-frame-p image)))
       (let* ((data (plist-get (cdr image) :data))
              (file (plist-get (cdr image) :file))
              (size (image-size image t))
@@ -110,7 +120,7 @@ the bottom."
                         (cl-sort images compare :key
                                  #'(lambda (image) (caddr (car image))))))
          (slack-image-help-echo (_window _string _pos)
-                                "RET: Open full image in another buffer")
+                                "RET: Open full image in another buffer (C-u RET: system viewer)")
          (propertize-image (image)
                            (concat (or pad "")
                                    (propertize "image"
@@ -147,7 +157,9 @@ WIDTH, HEIGHT, MAX-HEIGHT and MAX-WIDTH are passed to `create-image'."
                                                   (list :max-width max-width))))))
     (if gif-p
         image
-      (let ((final (if (and (display-graphic-p) imagemagick-available-p)
+      (let ((final (if (and (display-graphic-p)
+                            imagemagick-available-p
+                            (not (image-multi-frame-p image)))
                        (slack-image-shrink image max-height)
                      image)))
         (slack-image--round-content path final)))))
@@ -173,14 +185,20 @@ NO-TOKEN is the no-token argument."
   (if (and slack-render-image-p spec)
       (slack-if-let* ((path (slack-image-path (car spec))))
           (if (file-exists-p path)
-              (slack-mapconcat-images
-               (slack-image-slice
-                (slack-image--create path
-                                     :width (cadr spec)
-                                     :height (caddr spec)
-                                     :max-height (cadddr spec)
-                                     :max-width (cadr (cdddr spec))))
-               pad)
+              (let ((result
+                     (slack-mapconcat-images
+                      (slack-image-slice
+                       (slack-image--create path
+                                            :width (cadr spec)
+                                            :height (caddr spec)
+                                            :max-height (cadddr spec)
+                                            :max-width (cadr (cdddr spec))))
+                      pad)))
+                (when (and result (car spec))
+                  (add-text-properties 0 (length result)
+                                       (list 'slack-file-url (car spec))
+                                       result))
+                result)
             (propertize "[Image]"
                         'slack-image-spec spec
                         'no-token no-token))
@@ -221,26 +239,60 @@ DISPLAY-PROP may be a sliced image specification or an image object."
    ;; Plain image object
    (t display-prop)))
 
-(defun slack-image--open-file-url (url)
-  "Open the cached thumbnail for URL in another window.
-Downloads URL into the image cache first when it is missing."
+(defun slack-image--viewer-command (path)
+  "Return the argument list to open PATH with the system default viewer."
+  (pcase system-type
+    (`darwin (list "open" path))
+    (`windows-nt (list "cmd" "/c" "start" "" path))
+    (_ (list "xdg-open" path))))
+
+(defun slack-image--open-with-system-viewer (path)
+  "Open PATH with the system default image viewer.
+The viewer runs in a subprocess, so Emacs is never blocked by it."
+  (apply #'start-process "slack-image-viewer" nil
+         (slack-image--viewer-command path)))
+
+(defun slack-image--open-in-emacs (path)
+  "Open PATH in an image buffer in another window."
+  (condition-case err
+      (find-file-other-window path)
+    (error (user-error "Failed to open image: %s" (error-message-string err)))))
+
+(defun slack-image--ensure-downloaded (url path team then)
+  "Call THEN with no arguments once PATH exists.
+If PATH does not exist yet, download URL to it asynchronously
+first, so Emacs is not blocked while the file transfers."
+  (if (file-exists-p path)
+      (funcall then)
+    (message "Downloading image ...")
+    (slack-url-copy-file url path team
+                         :success then
+                         :error (lambda (&rest _)
+                                  (message "Failed to download image: %s" url))
+                         :token (slack-team-token team)
+                         :cookie (slack-team-cookie team))))
+
+(defun slack-image--open-file-url (url &optional arg)
+  "Open the cached full-size image for URL.
+If the file is not cached locally yet, it is downloaded
+asynchronously first and opened when the download completes.
+With ARG or `slack-image-open-externally' non-nil, open the image
+with the system default image viewer instead of an Emacs buffer
+in another window (ARG reverses the value of
+`slack-image-open-externally')."
   (slack-if-let*
       ((path (slack-image-path url))
        (team (and (bound-and-true-p slack-current-buffer)
                   (ignore-errors (slack-buffer-team slack-current-buffer)))))
-      (cl-labels
-          ((open-file ()
-             (condition-case err
-                 (find-file-other-window path)
-               (error (user-error "Failed to open image: %s"
-                                  (error-message-string err)))))
-           (on-success () (open-file)))
-        (if (file-exists-p path)
-            (open-file)
-          (slack-url-copy-file url path team
-                               :success #'on-success
-                               :token (slack-team-token team)
-                               :cookie (slack-team-cookie team))))))
+      (let ((externally (if arg
+                            (not slack-image-open-externally)
+                          slack-image-open-externally)))
+        (slack-image--ensure-downloaded
+         url path team
+         (lambda ()
+           (if externally
+               (slack-image--open-with-system-viewer path)
+             (slack-image--open-in-emacs path)))))))
 
 (defun slack-image--feed-buffer-p ()
   "Return non-nil when the current buffer is a feed-style Slack buffer.
@@ -250,16 +302,24 @@ item as read and jump to the underlying message."
                   'slack-all-threads-buffer-mode
                   'slack-stars-buffer-mode))
 
-(defun slack-image-open-at-point ()
-  "Open the full-size image for the thumbnail at point in another buffer.
+(defun slack-image-open-at-point (&optional arg)
+  "Open the full-size image for the thumbnail at point.
+If the file is not cached locally yet, it is downloaded
+asynchronously first and opened when the download completes.
+
+With prefix ARG or `slack-image-open-externally' non-nil, open
+the image with the system default image viewer instead of an
+Emacs buffer (ARG reverses the value of
+`slack-image-open-externally').
+
 When the thumbnail has no associated `slack-file-url' and the
 buffer is a feed buffer, delegate to `slack-feed-open-at-point'
 so RET still marks the activity as read and opens the message."
-  (interactive)
+  (interactive "P")
   (let ((url (get-text-property (point) 'slack-file-url)))
     (cond
      ((and url (not (slack-string-blankp url)))
-      (slack-image--open-file-url url))
+      (slack-image--open-file-url url arg))
      ((and (get-text-property (point) 'ts)
            (slack-image--feed-buffer-p))
       (call-interactively #'slack-feed-open-at-point))
@@ -267,8 +327,10 @@ so RET still marks the activity as read and opens the message."
 
 (defun slack-image--round-content (file image)
   "Wrap IMAGE (created from FILE) in an SVG with small rounded corners.
-Returns IMAGE unchanged if SVG is not available."
-  (if (and (image-type-available-p 'svg) (file-exists-p file))
+  Returns IMAGE unchanged if SVG is not available."
+  (if (and (image-type-available-p 'svg)
+           (file-exists-p file)
+           (not (image-multi-frame-p image)))
       (let* ((size (image-size image t))
              (w (car size))
              (h (cdr size)))
@@ -331,7 +393,8 @@ when SVG support is not available.  Results are cached."
                                    </svg>"
                                   size size size size r r size size mime b64)))
                        (create-image svg 'svg t :ascent 80))
-                   (create-image file nil nil :ascent 80))
+                   (create-image file nil nil
+                                 :width size :height size :ascent 80))
                  slack-image--profile-cache))))
 
 (defcustom slack-image-cache-max-age-days 30

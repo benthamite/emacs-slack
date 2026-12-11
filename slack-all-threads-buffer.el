@@ -126,9 +126,10 @@ TS is the ts argument."
 (defun slack-create-thread-view (payload team)
   "Create and return a new thread view instance from PAYLOAD.
 TEAM is the team argument."
-  (let ((room (slack-room-find (plist-get (plist-get payload :root_msg)
-                                          :channel)
-                               team)))
+  (let* ((channel (plist-get (plist-get payload :root_msg) :channel))
+         ;; a thread in a room we do not hold, such as an archived channel,
+         ;; still gives its messages their channel
+         (room (or (slack-room-find channel team) channel)))
     (make-instance 'slack-thread-view
                    :root_msg (slack-message-create (plist-get payload :root_msg) team room)
                    :latest_replies (mapcar #'(lambda (e) (slack-message-create e team room))
@@ -550,7 +551,7 @@ TS is the ts argument."
                           (message (slack-room-find-message room ts)))
               (display-thread message)
             (cl-labels
-                ((success (messages _next-cursor)
+                ((success (messages _next-cursor &optional _has-more)
                           (slack-room-set-messages room messages team)
                           (let ((message (slack-room-find-message room (slack-ts root))))
                             (display-thread message))))
