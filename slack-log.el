@@ -54,6 +54,13 @@ One of \\='info, \\='debug"
   :type 'string
   :group 'slack)
 
+(defcustom slack-event-log-max-size 1000000
+  "Maximum size in characters of a websocket event log buffer.
+When a buffer grows past it, its oldest half is deleted.  nil means no
+limit."
+  :type '(choice (const :tag "No limit" nil) natnum)
+  :group 'slack)
+
 (defcustom slack-log-logger
   nil
   "Function to log messages to another place than slack-log-buffer."
@@ -135,6 +142,7 @@ When OUT is non-nil, mark the payload as outgoing."
          (buf (get-buffer-create bufname)))
     (when buf
       (with-current-buffer buf
+        (buffer-disable-undo)
         (setq buffer-read-only nil)
         (save-excursion
           (goto-char (point-max))
@@ -142,7 +150,19 @@ When OUT is non-nil, mark the payload as outgoing."
                           (if out "Outgoing" "Incoming")
                           (format-time-string "%Y-%m-%d %H:%M:%S")
                           payload)))
+        (slack-log--trim-event-log)
         (setq buffer-read-only t)))))
+
+(defun slack-log--trim-event-log ()
+  "Delete the oldest half of the current buffer once it is too large.
+The limit is `slack-event-log-max-size'.  The deletion ends at a line
+start."
+  (when (and slack-event-log-max-size
+             (> (buffer-size) slack-event-log-max-size))
+    (save-excursion
+      (goto-char (- (point-max) (/ slack-event-log-max-size 2)))
+      (forward-line 1)
+      (delete-region (point-min) (point)))))
 
 (defun slack-log-open-websocket-buffer ()
   "Open the websocket debug buffer for a team selected interactively."

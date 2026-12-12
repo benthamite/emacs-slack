@@ -753,6 +753,11 @@ make sure to edit out credentials.
 You can also use `(setq slack-log-level 'trace)`, but that only if you
 need it because it will overwhelm your minibuffer with messages.
 
+Every websocket event is also written to a per-workspace buffer named
+`*slack-event-log: WORKSPACE*`. `slack-event-log-max-size` caps each of
+these buffers (one million characters by default); once a buffer passes
+the limit its oldest half is deleted. Set it to `nil` for no limit.
+
 ## Contributing
 
 Please open an issue or better pull request for things that trouble you. 

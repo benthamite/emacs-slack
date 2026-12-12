@@ -7,6 +7,11 @@ All notable changes to this project will be documented in this file.
 
 ** Added
 
+- The new ~slack-event-log-max-size~ option caps each websocket event
+  log buffer (one million characters by default); past it the oldest
+  half is deleted.  The buffers also no longer keep undo history.  They
+  used to grow without limit, to hundreds of megabytes in a long
+  session.
 - ~slack-refresh-token~ now extracts the token and cookies from a locally
   installed, signed-in Slack desktop app or Chrome store instead of only
   showing manual instructions.  The new ~slack-auth-extract~ module reads
