@@ -61,11 +61,13 @@ If your token expires, you can use `slack-refresh-token` for a way to refresh in
 
 ```
 
-Note: this mode defaults on marking all the messages processed as read. 
+Note: this mode defaults on marking a conversation as read when its buffer is
+shown in a window, and marking new messages as they arrive while it is visible.
+Conversations whose buffers are hidden stay unread.
 This will affects other clients if the mode is running, for example:
 1. emacs-slack is running
 2. mobile slack is running
-3. message arrives
+3. message arrives in a conversation you have on screen in Emacs
 4. emacs-slack marks it read
 5. mobile slack never shows it
 

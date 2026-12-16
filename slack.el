@@ -316,7 +316,7 @@ so interactive commands use it without prompting.
 :full-and-display-names [boolean] nil
 if t, use full name to display user name.
 :mark-as-read-immediately [boolean] these
-if t, mark messages as read when open channel.
+if t, mark messages as read when the channel is shown in a window.
 if nil, mark messages as read when cursor hovered.
 :modeline-enabled [boolean] nil
 if t, display mention count and has unread in modeline.

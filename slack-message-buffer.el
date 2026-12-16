@@ -155,7 +155,37 @@ Buffer-wide bindings:
   (setq lui-input-function 'slack-message--send)
   (setq-local slack-buffer-message-keymap slack-message-buffer-message-keymap)
   (cursor-sensor-mode)
+  (slack-message-buffer-track-display)
   (setq-local lui-max-buffer-size nil))
+
+(defvar-local slack-message-buffer--mark-pending nil
+  "Non-nil when this buffer was shown while the minibuffer was active.
+The buffer may be a mere preview then, so marking it as read waits until
+its window is selected.")
+
+(defun slack-message-buffer-track-display ()
+  "Mark the current message buffer as read whenever a window shows it."
+  (add-hook 'window-buffer-change-functions
+            #'slack-message-buffer--on-shown nil t)
+  (add-hook 'window-selection-change-functions
+            #'slack-message-buffer--on-selected nil t))
+
+(defun slack-message-buffer--on-shown (window)
+  "Mark the message buffer that WINDOW now shows as read.
+While the minibuffer is active, only note that the mark is pending."
+  (with-current-buffer (window-buffer window)
+    (setq slack-message-buffer--mark-pending
+          (and (active-minibuffer-window) t))
+    (unless slack-message-buffer--mark-pending
+      (slack-buffer-mark-latest-as-read slack-current-buffer))))
+
+(defun slack-message-buffer--on-selected (window)
+  "Carry out the pending mark of the buffer in WINDOW, once it is selected."
+  (with-current-buffer (window-buffer window)
+    (when (and slack-message-buffer--mark-pending
+               (eq window (selected-window)))
+      (setq slack-message-buffer--mark-pending nil)
+      (slack-buffer-mark-latest-as-read slack-current-buffer))))
 
 ;; Typing "@" or "#" at the start of a word opens the mention picker;
 ;; see `slack-message-embed-on-typing'.
@@ -255,6 +285,24 @@ AFTER-SUCCESS is called after the API call returns successfully."
         ;; update read counts after marking
         (slack-counts-update team)))))
 
+(cl-defmethod slack-buffer-mark-latest-as-read ((this slack-message-buffer))
+  "Mark the newest known message of THIS buffer's room as read.
+The team's counts may lag behind the messages drawn, so take the newer."
+  (slack-buffer-mark-as-read-up-to
+   this
+   (car (sort (delq nil (list (slack-buffer-latest-ts this)
+                              (oref this latest)))
+              (lambda (a b) (string< b a))))))
+
+(cl-defmethod slack-buffer-mark-as-read-up-to ((this slack-message-buffer) ts)
+  "Move the read mark of THIS buffer's room forward to TS.
+Send nothing when the room is already read up to TS, or when the team only
+marks the messages the cursor visits."
+  (when (and ts
+             (slack-team-mark-as-read-immediatelyp (slack-buffer-team this))
+             (string< (or (slack-buffer-last-read this) "0") ts))
+    (slack-buffer-update-mark-request this ts)))
+
 (cl-defmethod slack-buffer-send-message ((this slack-message-buffer) message)
   "Send MESSAGE from THIS buffer.
 Files queued on the draft are sent with it, and the queue is then emptied."
@@ -272,27 +320,32 @@ Files queued on the draft are sent with it, and the queue is then emptied."
   (slack-room-latest (slack-buffer-room this) (slack-buffer-team this)))
 
 (cl-defmethod slack-buffer-buffer ((this slack-message-buffer))
-  "Return the Emacs buffer for THIS, positioning point on last-read on first open."
+  "Return the Emacs buffer for THIS, positioning point on its first creation.
+This is a lookup: it must not mark anything as read, since background code
+calls it for hidden buffers and the drawing code calls it for every message.
+See `slack-message-buffer-track-display' for what marks the room."
   (let* ((buffer-already-exists-p (buffer-live-p (oref this buf)))
-         (buffer (cl-call-next-method))
-         (last-read (slack-buffer-last-read this)))
+         (buffer (cl-call-next-method)))
     (when buffer
       (with-current-buffer buffer
-        (if (slack-team-mark-as-read-immediatelyp (slack-buffer-team this))
-            (progn
-              (unless buffer-already-exists-p
-                (goto-char (marker-position lui-input-marker)))
-              (and (slack-buffer-latest-ts this)
-                   (slack-buffer-update-mark-request this
-                                                     (slack-buffer-latest-ts this))))
-          (unless buffer-already-exists-p
-            ;; "0" is the Slack API sentinel for "no messages read yet"
-            (when (or (string= "0" last-read)
-                      (null (slack-buffer-goto last-read)))
-              (goto-char (point-max))))
-          (unless (string= "0" last-read)
-            (slack-buffer-update-marker-overlay this)))))
+        (unless buffer-already-exists-p
+          (slack-buffer-goto-initial-position this))
+        ;; "0" is the Slack API sentinel for "no messages read yet"
+        (unless (string= "0" (slack-buffer-last-read this))
+          (slack-buffer-update-marker-overlay this))))
     buffer))
+
+(cl-defmethod slack-buffer-goto-initial-position ((this slack-message-buffer))
+  "Move point to where THIS buffer should open.
+That is the prompt when the team marks messages as read immediately, and the
+last-read message otherwise."
+  (let ((last-read (slack-buffer-last-read this)))
+    (cond
+     ((slack-team-mark-as-read-immediatelyp (slack-buffer-team this))
+      (goto-char (marker-position lui-input-marker)))
+     ((or (string= "0" last-read)
+          (null (slack-buffer-goto last-read)))
+      (goto-char (point-max))))))
 
 (cl-defmethod slack-buffer-visible-message-p ((this slack-message-buffer) message)
   "Return non-nil when MESSAGE should be shown in THIS buffer."
@@ -449,7 +502,16 @@ Each hole in the room's history gets a gap marker; see
      ((and message-ts (slack-buffer-goto message-ts)))
      (t
       (goto-char (min (+ (point-min) output-offset)
-                      (marker-position lui-output-marker)))))))
+                      (marker-position lui-output-marker)))))
+    (slack-buffer-mark-if-visible object)))
+
+(cl-defmethod slack-buffer-mark-if-visible ((this slack-message-buffer))
+  "Mark the room of THIS as read when the current frame shows its buffer.
+For history that arrives after the buffer was shown."
+  (when (and (slack-buffer-in-current-frame (oref this buf))
+             (not (buffer-local-value 'slack-message-buffer--mark-pending
+                                      (oref this buf))))
+    (slack-buffer-mark-latest-as-read this)))
 
 (cl-defmethod slack-buffer-redraw ((this slack-message-buffer))
   "Throw the drawn history away and draw it again from the room.
@@ -489,12 +551,9 @@ and its load-more line in step with that state."
 (cl-defmethod slack-buffer-update ((this slack-message-buffer) message &key replace)
   "Update THIS buffer with MESSAGE after new data arrives.
 With REPLACE non-nil, replace the rendered message instead of appending."
-  (let ((team (slack-buffer-team this))
-        (buffer (slack-buffer-buffer this)))
-    (when (and (slack-team-mark-as-read-immediatelyp team)
-               (slack-buffer-in-current-frame buffer))
-      (slack-buffer-update-mark-request this (slack-ts message)))
-
+  (let ((buffer (slack-buffer-buffer this)))
+    (when (slack-buffer-in-current-frame buffer)
+      (slack-buffer-mark-as-read-up-to this (slack-ts message)))
     (if replace (slack-buffer-replace this message)
       (with-current-buffer buffer
         (slack-buffer-insert-messages this (list message))))))
@@ -563,7 +622,8 @@ CURSOR is the pagination cursor for fetching older messages."
                                  (slack-buffer-delete-overlay this))
                                (slack-buffer-insert-messages this messages nil t)
                                (slack-buffer-goto (slack-buffer-last-read this))
-                               (slack-buffer-update-marker-overlay this))))))
+                               (slack-buffer-update-marker-overlay this)
+                               (slack-buffer-mark-if-visible this))))))
       (slack-conversations-history room team
                                    :oldest latest
                                    :after-success #'after-success))))
